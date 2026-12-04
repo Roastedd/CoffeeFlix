@@ -168,9 +168,7 @@
       "Discs with copy protection are not played, and the app says so",
       "Full DVD menus and music CDs are still only ideas"
     ],
-    "issues": [
-      23
-    ],
+    "issues": [],
     "status": "shipped",
     "since": "2026-10-28",
     "reply": "Disc images and VIDEO_TS folders are in the supporter preview, and a test film played smoothly on a Wii U. Next is more testing with disc images made from burned discs.",
