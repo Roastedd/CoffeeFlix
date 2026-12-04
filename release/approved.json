@@ -1,39 +1,5 @@
 {
   "schema": 1,
   "automatic": true,
-  "candidate": {
-    "tag": "v2.6.0",
-    "manifest_sha256": "7fc6b6d0372e1d86f4c953c55b81eda19f7f321f28b03e48d9ef0cc8c73eb496",
-    "tested_by": "Roastedd (maintainer) asked for this release on 2026-12-03; these exact files were not installed or run on a console",
-    "tested_at": "2026-12-03T23:10:00-08:00",
-    "devices": "None for these exact files. The same source (without the build switch that leaves the USB drive features out) runs as development builds on the maintainer's Wii U (Aroma): the last of them, from 2026-12-03, was tried through repeated HOME presses and returns without a crash. Tiramisu: no device.",
-    "notes": "Public release of the supporter previews 2.5.7 to 2.6.2 (DVD disc images and VIDEO_TS folders, Wii U games, radio, Twitch, more file types, move files, YouTube chapters / Up next / search, quieter sounds, steadier HOME and closing), built from CoffeeFlix master 4081050 (pull request #82) with the supporter-only features left out. The public build of this source passed in CI (Wii U build, FFmpeg and SDL2 patches applied). Desktop test suites for closing, HOME and the search history passed. The release notes tell people plainly that this exact build has not been run on a console and that parts of it have never been tried on one. Every console check is waived in writing below, on the maintainer's instruction to release.",
-    "blockers": [],
-    "checks": {
-      "install_aroma": {
-        "waived": "These exact files were not installed; the same source (apart from one build switch) runs as development builds on the maintainer's Wii U"
-      },
-      "install_tiramisu": {
-        "waived": "No Tiramisu device to test on; the release notes say it is untested"
-      },
-      "playback": {
-        "waived": "Not repeated on these files; playback of the same source was tried on the maintainer's console in development builds, and the release notes say parts have never been tried on a console"
-      },
-      "navigation": {
-        "waived": "Not repeated on these files; the same source was used on the maintainer's console in development builds"
-      },
-      "settings_persistence": {
-        "waived": "Not repeated on these files; no settings or storage change was checked on a console for this build"
-      },
-      "update_install": {
-        "waived": "Not repeated on these files; the updater is unchanged from 2.5.7"
-      },
-      "public_source_review": {
-        "waived": "The public source is an automatic export from the maintainer's tree through the release boundary check; the diff against 2.5.7 is large and was not read line by line by the maintainer"
-      },
-      "preview_feedback": {
-        "waived": "The supporter previews had feedback only from the maintainer's own testing; no outside report on these builds has been recorded"
-      }
-    }
-  }
+  "candidate": null
 }
