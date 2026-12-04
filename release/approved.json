@@ -5,7 +5,7 @@
     "tag": "v2.6.0",
     "manifest_sha256": "7fc6b6d0372e1d86f4c953c55b81eda19f7f321f28b03e48d9ef0cc8c73eb496",
     "tested_by": "Roastedd (maintainer) asked for this release on 2026-12-03; these exact files were not installed or run on a console",
-    "tested_at": "2026-12-03T23:40:00-08:00",
+    "tested_at": "2026-12-03T23:10:00-08:00",
     "devices": "None for these exact files. The same source (without the build switch that leaves the USB drive features out) runs as development builds on the maintainer's Wii U (Aroma): the last of them, from 2026-12-03, was tried through repeated HOME presses and returns without a crash. Tiramisu: no device.",
     "notes": "Public release of the supporter previews 2.5.7 to 2.6.2 (DVD disc images and VIDEO_TS folders, Wii U games, radio, Twitch, more file types, move files, YouTube chapters / Up next / search, quieter sounds, steadier HOME and closing), built from CoffeeFlix master 4081050 (pull request #82) with the supporter-only features left out. The public build of this source passed in CI (Wii U build, FFmpeg and SDL2 patches applied). Desktop test suites for closing, HOME and the search history passed. The release notes tell people plainly that this exact build has not been run on a console and that parts of it have never been tried on one. Every console check is waived in writing below, on the maintainer's instruction to release.",
     "blockers": [],
