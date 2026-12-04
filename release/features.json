@@ -29,26 +29,9 @@
   ],
   "2.6.0": [
     "dvd-playback",
-    "disc-browser",
-    "pro-controller-tv-controls",
-    "gamepad-keyboard-only",
-    "uk-radio",
-    "steadier-startup",
     "games-library",
-    "favorite-radio-stations",
-    "uk-radio-streams",
-    "faster-radio-connect",
     "more-file-types",
     "twitch-account",
-    "twitch-watching",
-    "chat-keyboard",
-    "move-files",
-    "thumbnails-one-file",
-    "quiet-sounds",
-    "youtube-chapters",
-    "youtube-up-next",
-    "youtube-search",
-    "steadier-home",
-    "search-history-clear"
+    "twitch-watching"
   ]
 }
