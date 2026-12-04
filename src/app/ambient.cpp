@@ -36,6 +36,7 @@ bool g_intro_done = false;
 bool g_intro_sound = false;
 
 bool g_saver_on = false;
+double g_hold_until = 0;   // no screensaver before this time (hold_off)
 bool g_forced = false;  // started by hand (Settings > Start the photo frame now)
 float g_saver = 0;      // 0..1 visibility
 float g_saver_t = 0;    // seconds shown, drives the drift
@@ -270,7 +271,8 @@ void begin(bool video_foreground) {
         after = getenv("COFFEEFLIX_SAVER") ? 3 : (int)store::get_int("screensaver", 300);   // (the tests don't wait minutes)
         read_ago = 0;
     }
-    bool want = (after > 0 && in.idle_time > after && !video_foreground && !screens::prompt_active()) || (g_forced && !video_foreground);
+    bool want = (after > 0 && in.idle_time > after && !video_foreground && !screens::prompt_active() && ui::time() >= g_hold_until) ||
+                (g_forced && !video_foreground);
     if (g_saver_on && g_saver_t > 0.5f && in.any()) want = false;  // any input wakes (not the press that started it by hand)
     if (g_saver_on && !g_forced && in.idle_time < 0.5) want = false;
     if (!want) g_forced = false;
@@ -292,6 +294,15 @@ void draw() {
 }
 
 bool intro_running() { return !g_intro_done; }
+
+void hold_off() { g_hold_until = ui::time() + 1.0; }
+
+bool covering() { return g_intro_done && g_saver_on && g_saver >= 0.999f; }
+
+int frame_gap_ms() {
+    if (!covering() || !photo_frame::wanted()) return 0;
+    return photo_frame::needs_fast_frames() ? 30 : 80;
+}
 
 void show_now() {
     if (g_intro_done) g_forced = true;

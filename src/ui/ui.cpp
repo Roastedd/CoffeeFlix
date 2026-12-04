@@ -687,10 +687,10 @@ void button_glyph(float cx, float cy, const char* button, float size) {
     text::draw(f, cx, cy - text::line_height(f) * 0.5f, button, c, text::CENTER);
 }
 
-void hint_bar(std::initializer_list<Hint> hints, float y) {
+void hint_bar(std::initializer_list<Hint> hints, float y, float right) {
     static const bool phone = platform::is_phone();  // taps, not buttons
     if (phone) return;
-    float x = W - 48;
+    float x = right;
     for (auto it = std::rbegin(hints); it != std::rend(hints); ++it) {
         float lw = text::measure(font::small_bold, it->label);
         x -= lw;

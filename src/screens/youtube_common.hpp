@@ -20,6 +20,10 @@ namespace yt {
 struct Feed {
     youtube::Results res;
     bool loading = false, loaded = false;
+    // With a `cache_key` the feed's first page is kept on the card (services/yt_feed_cache): load() shows last time's at once
+    // (`stale`) and replaces it when the new one arrives, and keeps it when the new one fails.
+    std::string cache_key;
+    bool stale = false;
     tasks::Scope scope;
     std::function<youtube::Results(const std::string& continuation)> fetch;
 
@@ -97,10 +101,29 @@ public:
     ~CommentsPanel();
     // Loads the video's comments (kept when it's the same video) and focuses the panel.
     void show(const std::string& video_id);
-    // Draws the panel in `r` and handles its input.
-    void frame(const Rect& r, float alpha);
+    // Draws the panel in `r` and handles its input. `switch_label`/`switch_to`: a chip at the top that goes to Up next.
+    void frame(const Rect& r, float alpha, const char* switch_label = nullptr, const std::function<void()>& switch_to = {});
     // B: from a comment's replies back to the list. False when there's nothing to go back to.
     bool back();
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> p_;
+};
+
+// --- up next -------------------------------------------------------------------------------
+// The suggestions beside a playing video, in the comments' place: pick one and it plays.
+class RelatedPanel {
+public:
+    RelatedPanel();
+    ~RelatedPanel();
+    // Loads what comes next to this video (kept for the same one) and focuses the list.
+    void show(const std::string& video_id);
+    // Draws the panel in `r`. `switch_label`/`switch_to`: a chip at the top that goes to the comments.
+    void frame(const Rect& r, float alpha, const std::function<void(const youtube::Video&)>& play, const char* switch_label,
+               const std::function<void()>& switch_to);
+    // Asks for a video's suggestions in the background, so the list is there when it is opened.
+    static void warm(const std::string& video_id);
 
 private:
     struct Impl;
@@ -111,6 +134,10 @@ private:
 std::unique_ptr<app::Screen> make_channel(const std::string& id, const std::string& name, const std::string& avatar = "");
 std::unique_ptr<app::Screen> make_playlist(const std::string& id, const std::string& title);
 std::unique_ptr<app::Screen> make_subscriptions();
+// Where YouTube's search bar goes: recent searches and ideas first, the keyboard from there.
+std::unique_ptr<app::Screen> make_search_page();
+// The results of a search, with filters and YouTube's suggested searches.
+std::unique_ptr<app::Screen> make_search_results(const std::string& query);
 std::unique_ptr<app::Screen> make_library();
 
 }  // namespace yt

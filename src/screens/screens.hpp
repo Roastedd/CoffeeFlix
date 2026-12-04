@@ -9,6 +9,7 @@
 #include "app/app.hpp"
 
 namespace podcasts { struct Show; }
+namespace radio { struct Station; }
 
 namespace screens {
 
@@ -20,10 +21,23 @@ std::unique_ptr<app::Screen> make_youtube();
 std::unique_ptr<app::Screen> make_jellyfin();
 std::unique_ptr<app::Screen> make_navidrome();
 std::unique_ptr<app::Screen> make_twitch();
+std::unique_ptr<app::Screen> make_twitch_signin(bool enable_chat = false);
+void twitch_account_menu();
+std::unique_ptr<app::Screen> make_twitch_channel(const std::string& login);
+void twitch_channel_menu(const std::string& login);
 std::unique_ptr<app::Screen> make_radio();
+void play_radio_station(const radio::Station& station);
 std::unique_ptr<app::Screen> make_podcasts();
 std::unique_ptr<app::Screen> make_media();
 std::unique_ptr<app::Screen> make_games();
+// My Media > USB drives: PC-formatted sticks and disks, read by the app itself (FAT32, exFAT).
+std::unique_ptr<app::Screen> make_usb_storage();
+// My Media > DVD drive: a USB DVD drive and its disc.
+std::unique_ptr<app::Screen> make_usb_drive(bool look_now = false);  // look_now: from the disc card on Home
+// The files of the disc in the USB drive (a data disc: videos and music), folder `dir` of it; `service` keys resume points.
+std::unique_ptr<app::Screen> make_disc_browser(const std::string& dir, const std::string& title, const std::string& service);
+// "INDIANA_JONES_RAIDERS" -> "Indiana Jones Raiders": a disc's volume name as a title.
+std::string disc_display_name(const std::string& volume);
 std::unique_ptr<app::Screen> make_receive_files();
 std::unique_ptr<app::Screen> make_settings();
 // One page of Settings (1 General ... 7 Updates and about), for the screenshot tests.

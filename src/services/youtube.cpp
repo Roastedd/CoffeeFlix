@@ -1,4 +1,5 @@
 #include "services/youtube.hpp"
+#include "services/yt_chapters.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -11,7 +12,10 @@
 #include <memory>
 #include <mutex>
 #include <random>
+#include <chrono>
+#include <condition_variable>
 #include <set>
+#include <thread>
 
 #include "core/http.hpp"
 #include "core/i18n.hpp"
@@ -28,6 +32,7 @@
 #include "services/title_tidy.hpp"
 #include "services/yt_account.hpp"
 #include "services/yt_recs.hpp"
+#include "core/gate.hpp"
 
 namespace youtube {
 
@@ -114,6 +119,15 @@ json_t* context(const Client& c) {
 // `token`: an access token of the signed-in account (services/yt_account).
 // `fields` (an X-Goog-FieldMask) trims the answer to what's needed: a whole player response
 // is a lot of JSON for the Wii U to parse.
+// How many requests to YouTube's API are on the way at once. A YouTube page asks for a dozen feeds, each of which asks for
+// four to seven things on threads of its own: thirty TLS handshakes (a second of processor each on the Wii U) and thirty
+// answers to parse at the same moment, and the console's network core gave up on all of them, a video's too. Three at a time
+// is plenty for a link that carries 800 KB/s; the rest wait in the order they came. (Settings of the developer: yt_parallel.)
+core::Gate& api_gate() {
+    static core::Gate gate((int)std::clamp<int64_t>(store::get_int("yt_parallel", 3), 1, 8));
+    return gate;
+}
+
 json::Doc call(const char* endpoint, const Client& c, json_t* body, std::string& error, const std::string& token = "",
                long* status = nullptr, const char* fields = nullptr) {
     json_object_set_new(body, "context", context(c));
@@ -129,7 +143,17 @@ json::Doc call(const char* endpoint, const Client& c, json_t* body, std::string&
     if (!vd.empty()) headers.emplace_back("X-Goog-Visitor-Id", vd);
     if (!token.empty()) headers.emplace_back("Authorization", "Bearer " + token);
     if (fields) headers.emplace_back("X-Goog-FieldMask", fields);
+    // Starting a video never waits behind a page's feeds: "player" goes straight through.
+    std::unique_ptr<core::Gate::Pass> turn;
+    double waited_from = util::now_seconds();
+    if (std::strcmp(endpoint, "player") != 0) {
+        turn = std::make_unique<core::Gate::Pass>(api_gate());
+        const double waited = util::now_seconds() - waited_from;
+        if (waited > 4.0) log_message(LOG_WARNING, "YouTube", "%s waited %.1f s for its turn (%d on the way, %d behind it)", endpoint, waited,
+                                      api_gate().running(), api_gate().waiting());
+    }
     http::Response r = http::post_json(api_base() + endpoint + "?prettyPrint=false", payload, headers, 20);
+    turn.reset();  // the parsing below is on this thread, but the network is free for the next
     if (status) *status = r.status;
     if (!r.ok()) {
         error = !r.error.empty() ? r.error : r.status ? util::fmt(tr("YouTube answered %ld"), r.status) : tr("YouTube request failed");
@@ -694,6 +718,9 @@ bool try_client(const Client& c, const std::string& id, int quality, player::Sou
         Details d = details_of(root);
         if (!d.views.empty()) src.views = d.views;
         if (!d.posted.empty()) src.posted = d.posted;
+        // Chapters: the playback clients leave out YouTube's own list, but the description has it as text.
+        src.chapters = parse_chapters(json::str(details, {"shortDescription"}), (double)json::num(details, {"lengthSeconds"}));
+        if (!src.chapters.empty()) log_message(LOG_OK, "YouTube", "%s: %zu chapters from the description", id.c_str(), src.chapters.size());
     }
     src.user_agent = c.user_agent;
     // Files (not HLS) through libcurl in ranged chunks: FFmpeg's single whole-file request to
@@ -907,22 +934,76 @@ Results trending() {
     // broad topics instead.
     static const char* const QUERIES[] = {"music video", "gaming", "news today", "official trailer", "comedy",
                                           "sports highlights"};
-    std::vector<std::future<Results>> parts;
-    for (const char* q : QUERIES)
-        parts.push_back(std::async(std::launch::async, [q] { return search(q, PARAMS_POPULAR_WEEK); }));
-    std::vector<Results> got;
+    constexpr size_t N = sizeof(QUERIES) / sizeof(QUERIES[0]);
+    // The six searches run side by side (the gate lets three through at a time) and the shelf is made from what has come once
+    // enough has: a slow one (a search can take 40 s on a bad link) no longer holds the whole page up. The rest still finish,
+    // and make the kept copy complete for the next time.
+    struct Shared {
+        std::mutex m;
+        std::condition_variable cv;
+        std::vector<Results> got = std::vector<Results>(N);
+        std::vector<bool> done = std::vector<bool>(N, false);
+        size_t count = 0;
+        bool returned = false;  // the caller left with what there was
+    };
+    auto shared = std::make_shared<Shared>();
+    auto make = [](const std::vector<Results>& got, const std::vector<bool>& done) {
+        Results out;
+        std::vector<const Results*> have;
+        for (size_t i = 0; i < got.size(); i++) {
+            if (!done[i]) continue;
+            have.push_back(&got[i]);
+            if (!got[i].ok && out.error.empty()) out.error = got[i].error;
+        }
+        std::set<std::string> seen;
+        for (size_t k = 0; k < 8; k++)
+            for (const Results* r : have)
+                if (k < r->items.size() && seen.insert(r->items[k].id).second) out.items.push_back(r->items[k]);
+        locale_bias::filter(out.items, 16);  // the world's most viewed is mostly made for someone else
+        out.ok = !out.items.empty() || out.error.empty();
+        return out;
+    };
+    for (size_t i = 0; i < N; i++)
+        std::thread([shared, i, make] {
+            Results r = search(QUERIES[i], PARAMS_POPULAR_WEEK);
+            Results complete;
+            bool finish_late = false;
+            {
+                std::lock_guard<std::mutex> lk(shared->m);
+                shared->got[i] = std::move(r);
+                shared->done[i] = true;
+                shared->count++;
+                if (shared->count == N && shared->returned) {
+                    complete = make(shared->got, shared->done);
+                    finish_late = true;
+                }
+            }
+            shared->cv.notify_all();
+            if (finish_late && !complete.items.empty()) {  // after the caller went: the complete shelf is kept for the next one
+                std::lock_guard<std::mutex> lk(m);
+                cached = std::move(complete);
+                cached_region = store::get_str("yt_region", "US");
+                cached_at = util::now_seconds();
+            }
+        }).detach();
     Results out;
-    for (auto& p : parts) {
-        got.push_back(p.get());
-        if (!got.back().ok && out.error.empty()) out.error = got.back().error;
+    {
+        const double began = util::now_seconds();
+        std::unique_lock<std::mutex> lk(shared->m);
+        for (;;) {
+            const double took = util::now_seconds() - began;
+            if (shared->count == N) break;
+            if (shared->count >= 3 && took >= 3.0) break;    // half of it, and patient enough
+            if (shared->count >= 1 && took >= 15.0) break;   // something, after a long wait
+            if (took >= 45.0) break;                         // nothing: the answer is the error
+            shared->cv.wait_for(lk, std::chrono::milliseconds(250));
+        }
+        shared->returned = true;
+        out = make(shared->got, shared->done);
+        if (shared->count < N)
+            log_message(LOG_OK, "YouTube", "The popular shelf is made from %zu of %zu searches (the others are still on the way)", shared->count, N);
     }
-    std::set<std::string> seen;
-    for (size_t k = 0; k < 8; k++)
-        for (auto& r : got)
-            if (k < r.items.size() && seen.insert(r.items[k].id).second) out.items.push_back(r.items[k]);
-    locale_bias::filter(out.items, 16);  // the world's most viewed is mostly made for someone else
-    out.ok = !out.items.empty() || out.error.empty();
-    if (!out.items.empty()) {
+    if (!out.items.empty() && shared->count == N) {
         cached = out;
         cached_region = region;
         cached_at = util::now_seconds();
@@ -1368,8 +1449,76 @@ std::vector<Segment> sponsor_segments(const std::string& video_id) {
     return out;
 }
 
+std::string search_params(const SearchFilters& f) {
+    // `params` is a small protobuf message: field 1 the sort, field 2 the filters (1 upload date, 2 type, 3 length, 8 live), as
+    // base64 with the = signs escaped. Videos only (type 1), always: the pages show videos.
+    std::string filters;
+    auto put = [&](int tag, int value) { filters.push_back((char)tag); filters.push_back((char)value); };
+    if (f.date != UploadDate::ANY) put(0x08, (int)f.date);
+    put(0x10, 1);
+    if (f.length != Length::ANY) put(0x18, (int)f.length);
+    if (f.live) put(0x40, 1);
+    std::string msg;
+    if (f.sort != SortBy::RELEVANCE) {
+        msg.push_back(0x08);
+        msg.push_back((char)(int)f.sort);
+    }
+    msg.push_back(0x12);
+    msg.push_back((char)filters.size());
+    msg += filters;
+    static const char* const B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out;
+    for (size_t i = 0; i < msg.size(); i += 3) {
+        const uint32_t n = (uint8_t)msg[i] << 16 | (i + 1 < msg.size() ? (uint8_t)msg[i + 1] << 8 : 0) | (i + 2 < msg.size() ? (uint8_t)msg[i + 2] : 0);
+        out.push_back(B64[(n >> 18) & 63]);
+        out.push_back(B64[(n >> 12) & 63]);
+        out.push_back(i + 1 < msg.size() ? B64[(n >> 6) & 63] : '=');
+        out.push_back(i + 2 < msg.size() ? B64[n & 63] : '=');
+    }
+    std::string escaped;
+    for (char c : out) escaped += c == '=' ? "%3D" : std::string(1, c);
+    return escaped;
+}
+
+std::vector<std::string> autocomplete(const std::string& query) {
+    const std::string q = util::trim(query);
+    if (q.size() < 2 || store::kids_profile()) return {};
+    static std::mutex m;
+    static std::map<std::string, std::pair<double, std::vector<std::string>>> cache;
+    {
+        std::lock_guard<std::mutex> lk(m);
+        auto it = cache.find(util::lower(q));
+        if (it != cache.end() && util::now_seconds() - it->second.first < 600) return it->second.second;
+    }
+    // Google's suggestion service in YouTube mode (ds=yt); client=firefox answers a plain ["query", ["one", "two", ...]].
+    static const std::string base = util::env_or("COFFEEFLIX_YT_SUGGEST", "https://suggestqueries.google.com/complete/search");
+    http::Response r = http::get(base + "?client=firefox&ds=yt&hl=en&q=" + util::url_encode(q), {}, 6);
+    std::vector<std::string> out;
+    if (r.ok()) {
+        json::Doc doc = json::Doc::parse(r.body);
+        json_t* list = json::at(doc.get(), {1});
+        for (size_t i = 0; i < json_array_size(list) && out.size() < 8; i++) {
+            std::string s = util::trim(json::str(json_array_get(list, i)));
+            if (!s.empty() && util::lower(s) != util::lower(q)) out.push_back(std::move(s));
+        }
+        std::lock_guard<std::mutex> lk(m);
+        if (cache.size() > 60) cache.clear();
+        cache[util::lower(q)] = {util::now_seconds(), out};
+    }
+    return out;
+}
+
 Results related(const std::string& video_id) {
     if (store::kids_profile()) return fail(tr("Not in a kids profile"));
+    // Asked for by the autoplay, by the Up next list on the TV and by the one on the GamePad (and by the recommendations): one
+    // answer, kept for ten minutes, instead of a request and a 300 KB answer to parse each.
+    static std::mutex cache_m;
+    static std::map<std::string, std::pair<double, Results>> cache;
+    {
+        std::lock_guard<std::mutex> lk(cache_m);
+        auto it = cache.find(video_id);
+        if (it != cache.end() && util::now_seconds() - it->second.first < 600) return it->second.second;
+    }
     std::string err;
     json_t* body = json_object();
     json_object_set_new(body, "videoId", json_string(video_id.c_str()));
@@ -1384,6 +1533,11 @@ Results related(const std::string& video_id) {
     Results r = parse_results(side ? side : doc.get());
     r.items.erase(std::remove_if(r.items.begin(), r.items.end(), [&](const Video& v) { return v.id == video_id; }),
                   r.items.end());
+    if (r.ok && !r.items.empty()) {
+        std::lock_guard<std::mutex> lk(cache_m);
+        if (cache.size() > 24) cache.clear();
+        cache[video_id] = {util::now_seconds(), r};
+    }
     return r;
 }
 

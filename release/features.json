@@ -26,5 +26,39 @@
     "supporter-updates",
     "youtube-community",
     "remember-subtitles"
+  ],
+  "2.5.7": [
+    "dvd-playback",
+    "usb-dvd-drive",
+    "disc-browser",
+    "pro-controller-tv-controls",
+    "gamepad-keyboard-only",
+    "uk-radio",
+    "steadier-startup"
+  ],
+  "2.5.8": [
+    "games-library",
+    "favorite-radio-stations",
+    "uk-radio-streams",
+    "faster-radio-connect"
+  ],
+  "2.6.0": [
+    "usb-drives",
+    "more-file-types",
+    "twitch-account",
+    "twitch-watching",
+    "chat-keyboard"
+  ],
+  "2.6.1": [
+    "move-files",
+    "thumbnails-one-file",
+    "quiet-sounds",
+    "youtube-chapters",
+    "youtube-up-next",
+    "youtube-search"
+  ],
+  "2.6.2": [
+    "steadier-home",
+    "search-history-clear"
   ]
 }

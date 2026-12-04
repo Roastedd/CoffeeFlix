@@ -27,10 +27,13 @@ struct Xform {
 
 struct State {
     SDL_Renderer* renderer = nullptr;
+    SDL_Texture* requested_target = nullptr;
+    uint64_t target_changes = 0;
     SDL_Texture* atlas = nullptr;
     std::vector<uint8_t> atlas_px;  // RGBA8, ATLAS_SIZE * ATLAS_SIZE * 4
     SDL_Rect dirty{0, 0, 0, 0};
     bool has_dirty = false;
+    bool muted = false;
     int generation = 0;
 
     // shelf packer for the dynamic part of the atlas
@@ -50,6 +53,19 @@ struct State {
     // scratch buffers for path generation
     std::vector<float> px, py, nx, ny;
 } S;
+
+bool apply_target() {
+    if (SDL_GetRenderTarget(S.renderer) == S.requested_target) return true;
+    if (SDL_SetRenderTarget(S.renderer, S.requested_target) != 0) {
+        static int reported = 0;
+        if (reported++ < 5) log_message(LOG_ERROR, "gfx", "Render target change failed: %s", SDL_GetError());
+        return false;  // never submit a Pad overlay to the TV on failure
+    }
+    ++S.target_changes;
+    // A deferred clip may have been established before the SDL target changed.
+    SDL_RenderSetClipRect(S.renderer, S.clips.empty() ? nullptr : &S.clips.back());
+    return true;
+}
 
 inline SDL_FPoint white_uv() {
     return SDL_FPoint{(WHITE_REGION.x + 2.0f) / ATLAS_SIZE, (WHITE_REGION.y + 2.0f) / ATLAS_SIZE};
@@ -260,6 +276,8 @@ Color lerp(Color a, Color b, float t) {
 
 void init(SDL_Renderer* renderer) {
     S.renderer = renderer;
+    S.requested_target = SDL_GetRenderTarget(renderer);
+    S.target_changes = 0;
     S.atlas_px.assign((size_t)ATLAS_SIZE * ATLAS_SIZE * 4, 0);
     for (size_t i = 0; i < S.atlas_px.size(); i += 4) {
         S.atlas_px[i] = S.atlas_px[i + 1] = S.atlas_px[i + 2] = 255;  // white, transparent
@@ -292,6 +310,8 @@ SDL_Renderer* renderer() { return S.renderer; }
 float output_scale() { return S.out_scale; }
 
 void begin_frame(Color clear) {
+    S.requested_target = SDL_GetRenderTarget(S.renderer);
+    S.muted = false;
     S.clips.clear();
     S.alphas.clear();
     S.xforms.clear();
@@ -305,17 +325,36 @@ void begin_frame(Color clear) {
 
 void end_frame() { flush(); }
 
-void set_target(SDL_Texture* target) {
+void set_muted(bool muted) {
+    flush();
+    S.muted = muted;
+}
+
+void set_target(SDL_Texture* target, bool deferred) {
     flush();
     S.clips.clear();
-    SDL_SetRenderTarget(S.renderer, target);
+    S.requested_target = target;
+    if (!deferred) apply_target();
+    // Also reset the actual clip if a deferred request names the target which
+    // is already selected. Changing render scope still clears its clip state.
     SDL_RenderSetClipRect(S.renderer, nullptr);
     S.batch_tex = S.atlas;
 }
 
+uint64_t target_changes() { return S.target_changes; }
+
 void flush() {
+    if (S.muted) {
+        S.verts.clear();
+        S.idx.clear();
+        return;
+    }
     if (S.idx.empty()) {
         S.verts.clear();
+        return;
+    }
+    if (!apply_target()) {
+        S.verts.clear(); S.idx.clear();
         return;
     }
     if (S.batch_tex == S.atlas) upload_dirty();
@@ -541,6 +580,17 @@ static void draw_image(SDL_Texture* tex, const Rect& ldst, Color tint, float rad
 
 void image(SDL_Texture* tex, const Rect& ldst, Color tint, float radius, const Rect& uv) {
     draw_image(tex, ldst, tint, radius, uv, 0);
+}
+
+void image_grad(SDL_Texture* tex, const Rect& dst, Color tl, Color tr, Color bl, Color br, const Rect& uv) {
+    if (!tex || dst.w <= 0 || dst.h <= 0) return;
+    use_texture(tex);
+    const Rect r = to_screen(dst);
+    const int a = add_vertex(r.x, r.y, to_sdl(tl), uv.x, uv.y);
+    const int b = add_vertex(r.r(), r.y, to_sdl(tr), uv.r(), uv.y);
+    const int c = add_vertex(r.r(), r.b(), to_sdl(br), uv.r(), uv.b());
+    const int d = add_vertex(r.x, r.b(), to_sdl(bl), uv.x, uv.b());
+    add_quad(a, b, c, d);
 }
 
 void image_rotated(SDL_Texture* tex, const Rect& dst, int quarter_turns, Color tint, float radius) {

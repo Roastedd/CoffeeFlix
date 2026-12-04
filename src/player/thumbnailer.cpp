@@ -1,4 +1,5 @@
 #include "player/thumbnailer.hpp"
+#include "storage/volumes.hpp"
 
 extern "C" {
 #include <libavcodec/avcodec.h>
@@ -10,19 +11,44 @@ extern "C" {
 
 #include <algorithm>
 #include <cstdio>
+#include <mutex>
+#include <sys/stat.h>
+#include <unordered_set>
 
+#include "core/thumb_pack.hpp"
 #include "core/util.hpp"
+#include "gfx/jpeg_tools.hpp"
 #include "logger/logger.hpp"
 #include "platform/platform.hpp"
+#include "player/dvd.hpp"
 #include "player/orientation.hpp"
 
 namespace player {
 
 namespace {
 
+std::mutex g_fail_m;
+std::unordered_set<uint64_t> g_failed_probes;  // this run's: key ^ stamp
+
+// What changes when the file does: its size and time, so a replaced file gets a new still.
+std::string cache_meta_key(const std::string& path) {
+    if (dvd_is_disc_path(path)) return "disc|" + path;
+    if (storage::is_volume_path(path)) {
+        storage::Stat st{};
+        if (storage::stat_path(path, st) == 0)
+            return util::fmt("vol|%llu|%lld", (unsigned long long)st.size, (long long)st.mtime);
+        return "vol";
+    }
+    struct stat st{};
+    if (stat(path.c_str(), &st) == 0) return util::fmt("fs|%lld|%lld", (long long)st.st_size, (long long)st.st_mtime);
+    return "fs";
+}
+
 SDL_Surface* grab_frame(const std::string& path, int max_w) {
     AVFormatContext* fmt = nullptr;
-    if (avformat_open_input(&fmt, path.c_str(), nullptr, nullptr) < 0) return nullptr;
+    const bool disc = dvd_is_disc_path(path);  // a DVD: a picture of its film
+    if ((disc ? dvd_open_input(&fmt, path, nullptr) : avformat_open_input(&fmt, storage::ffmpeg_name(path).c_str(), nullptr, nullptr)) < 0)
+        return nullptr;
     SDL_Surface* out = nullptr;
     AVCodecContext* dec = nullptr;
     AVFrame* frame = av_frame_alloc();
@@ -31,6 +57,7 @@ SDL_Surface* grab_frame(const std::string& path, int max_w) {
     do {
         fmt->probesize = 2 << 20;
         if (avformat_find_stream_info(fmt, nullptr) < 0) break;
+        dvd_io_describe(fmt);  // a disc's length: where 10% in is
         int vi = av_find_best_stream(fmt, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
         if (vi < 0) break;
         AVStream* st = fmt->streams[vi];
@@ -91,49 +118,52 @@ SDL_Surface* grab_frame(const std::string& path, int max_w) {
     av_packet_free(&pkt);
     av_frame_free(&frame);
     if (dec) avcodec_free_context(&dec);
-    avformat_close_input(&fmt);
+    if (disc) dvd_close_input(&fmt);
+    else avformat_close_input(&fmt);
     return out;
 }
 
 }  // namespace
 
 SDL_Surface* video_thumbnail(const std::string& path, int max_w) {
-    std::string dir = platform::data_dir() + "/thumbs";
-    // "-o1": stills made upright and with square pixels (older ones, without the tag, weren't).
-    const unsigned long long key = util::hash64(path);
-    std::string cached = util::fmt("%s/%016llx-%d-o1.jpg", dir.c_str(), key, max_w);
-    if (util::file_exists(cached)) {
-        if (SDL_Surface* s = IMG_Load(cached.c_str())) return s;
+    // The still is kept in the thumbnail pack (core/thumb_pack.hpp), not in a file of its own. "video-o1": made upright and
+    // with square pixels (stills of an older kind never match); the stamp changes with the file or disc.
+    // One picture for a video: a different width (rarely asked) writes over it.
+    const uint64_t key = util::hash64(path + "|video-o1");
+    const uint64_t stamp = util::hash64(cache_meta_key(path) + "|" + std::to_string(max_w));
+    std::string jpg;
+    if (thumb_pack::get(key, stamp, jpg)) {
+        SDL_RWops* rw = SDL_RWFromConstMem(jpg.data(), (int)jpg.size());
+        SDL_Surface* raw = rw ? IMG_Load_RW(rw, 1) : nullptr;
+        SDL_Surface* rgba = raw ? SDL_ConvertSurfaceFormat(raw, SDL_PIXELFORMAT_RGBA32, 0) : nullptr;
+        if (raw) SDL_FreeSurface(raw);
+        if (rgba) return rgba;
+    }
+    {
+        std::lock_guard<std::mutex> lk(g_fail_m);
+        if (g_failed_probes.count(key ^ stamp)) return nullptr;
+    }
+    if (thumb_pack::failed_recently(key, stamp)) {
+        std::lock_guard<std::mutex> lk(g_fail_m);
+        g_failed_probes.insert(key ^ stamp);
+        return nullptr;
     }
     SDL_Surface* s = grab_frame(path, max_w);
-    if (!s) return nullptr;
-    std::remove(util::fmt("%s/%016llx-%d.jpg", dir.c_str(), key, max_w).c_str());
-    util::make_dirs(dir);
-    if (IMG_SaveJPG(s, cached.c_str(), 82) != 0) IMG_SavePNG(s, cached.c_str());
+    if (!s) {
+        thumb_pack::put_failure(key, stamp);
+        std::lock_guard<std::mutex> lk(g_fail_m);
+        g_failed_probes.insert(key ^ stamp);
+        return nullptr;
+    }
+    const std::string kept = jpeg_tools::encode(s, 82);
+    if (!kept.empty()) thumb_pack::put(key, stamp, kept);
     return s;
 }
 
-}  // namespace player
-
-// --- forgetting a video's stills ------------------------------------------------------------
-#include <dirent.h>
-
-#include <cstring>
-#include <vector>
-
-namespace player {
-
 void forget_thumbnail(const std::string& path) {
-    std::string dir = platform::data_dir() + "/thumbs";
-    // Every size and version of it: "<hash of the path>-<width>[-tag].jpg".
-    std::string prefix = util::fmt("%016llx-", (unsigned long long)util::hash64(path));
-    DIR* d = opendir(dir.c_str());
-    if (!d) return;
-    std::vector<std::string> doomed;
-    while (dirent* de = readdir(d))
-        if (strncmp(de->d_name, prefix.c_str(), prefix.size()) == 0) doomed.push_back(dir + "/" + de->d_name);
-    closedir(d);
-    for (const std::string& f : doomed) std::remove(f.c_str());
+    thumb_pack::forget(util::hash64(path + "|video-o1"));
+    std::lock_guard<std::mutex> lk(g_fail_m);
+    g_failed_probes.clear();
 }
 
 }  // namespace player
