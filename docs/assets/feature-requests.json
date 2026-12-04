@@ -159,11 +159,10 @@
     "id": "dvd-playback",
     "category": "Discs & files",
     "title": "DVD playback",
-    "summary": "Watch DVDs you own on the Wii U: disc images, VIDEO_TS folders and a USB DVD drive.",
+    "summary": "Watch DVDs you own on the Wii U: disc images and VIDEO_TS folders.",
     "includes": [
       "Disc images (.iso, including split images) and VIDEO_TS folders",
       "A title picker, chapters, subtitles and the audio language you choose",
-      "A disc in a USB DVD drive shows up on Home",
       "Discs with copy protection are not played, and the app says so",
       "Full DVD menus and music CDs are still only ideas"
     ],
@@ -172,7 +171,7 @@
     ],
     "status": "in-progress",
     "since": "2026-10-28",
-    "reply": "Disc images and VIDEO_TS folders are in the supporter preview, and a test film played smoothly on a Wii U. Reading a disc from a USB DVD drive is built but still being worked out on the console. Next is more testing with burned discs."
+    "reply": "Disc images and VIDEO_TS folders are in the supporter preview, and a test film played smoothly on a Wii U. Next is more testing with disc images made from burned discs."
   },
   {
     "id": "remember-subtitles",
@@ -193,7 +192,7 @@
     "id": "m3u-playlists",
     "category": "Discs & files",
     "title": "M3U playlists",
-    "summary": "Open M3U playlists from the SD card or a USB drive and play your videos and music straight from them, like WiiMC.",
+    "summary": "Open M3U playlists from the SD card and play your videos and music straight from them, like WiiMC.",
     "includes": [],
     "issues": [
       38
