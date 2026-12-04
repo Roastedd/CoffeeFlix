@@ -120,9 +120,10 @@
     "issues": [
       13
     ],
-    "status": "in-progress",
+    "status": "shipped",
     "since": "2026-11-04",
-    "reply": "Signing in with a code from your phone works, and your followed channels show up, including after a restart. Channel points are the hard part: Twitch refused the app’s request to even look at a points balance, so I can’t promise earning or claiming them."
+    "reply": "Signing in with a code from your phone works, and your followed channels show up, including after a restart. Channel points are the hard part: Twitch refused the app’s request to even look at a points balance, so I can’t promise earning or claiming them.",
+    "shipped_in": "2.6.0"
   },
   {
     "id": "twitch-watching",
@@ -137,9 +138,10 @@
     "issues": [
       13
     ],
-    "status": "in-progress",
+    "status": "shipped",
     "since": "2026-11-05",
-    "reply": "Past broadcasts play and pick up where you left off on my Wii U. Chat with emotes, bigger text and an on-screen keyboard is built, and I’m still testing it on the console. Polls and predictions aren’t started."
+    "reply": "Past broadcasts play and pick up where you left off on my Wii U. Chat with emotes, bigger text and an on-screen keyboard is built, and I’m still testing it on the console. Polls and predictions aren’t started.",
+    "shipped_in": "2.6.0"
   },
   {
     "id": "navidrome-support",
@@ -166,12 +168,11 @@
       "Discs with copy protection are not played, and the app says so",
       "Full DVD menus and music CDs are still only ideas"
     ],
-    "issues": [
-      23
-    ],
-    "status": "in-progress",
+    "issues": [],
+    "status": "shipped",
     "since": "2026-10-28",
-    "reply": "Disc images and VIDEO_TS folders are in the supporter preview, and a test film played smoothly on a Wii U. Next is more testing with disc images made from burned discs."
+    "reply": "Disc images and VIDEO_TS folders are in the supporter preview, and a test film played smoothly on a Wii U. Next is more testing with disc images made from burned discs.",
+    "shipped_in": "2.6.0"
   },
   {
     "id": "remember-subtitles",
@@ -274,9 +275,10 @@
       "Video: Windows Media (.wmv, .asf), phone videos (.3gp), Flash video (.flv), RealMedia (.rm), Ogg Theora (.ogv) and camcorder files (.mts)",
       "Music: Windows Media Audio (.wma), AIFF, Monkey’s Audio (.ape), AMR, and AC-3, E-AC-3 and DTS files"
     ],
-    "status": "in-progress",
+    "status": "shipped",
     "since": "2026-11-08",
-    "reply": "Added to the Wii U build and played from start to finish in a Wii U emulator. The console’s processor plays these, so they’re best at standard definition. HEVC (H.265), VP9 and AV1 are still too heavy for the Wii U."
+    "reply": "Added to the Wii U build and played from start to finish in a Wii U emulator. The console’s processor plays these, so they’re best at standard definition. HEVC (H.265), VP9 and AV1 are still too heavy for the Wii U.",
+    "shipped_in": "2.6.0"
   },
   {
     "id": "games-library",
@@ -288,9 +290,10 @@
       "A Recently played row on Home",
       "Play modes for Wii Virtual Console games"
     ],
-    "status": "in-progress",
+    "status": "shipped",
     "since": "2026-11-01",
-    "reply": "A community pull request (#53) added this. It’s in my development version and the supporter preview. Starting a game from CoffeeFlix first crashed the Wii U Menu; that is fixed and it works for Wii U games on my console. Wii Virtual Console games and games on a USB drive still need testing."
+    "reply": "A community pull request (#53) added this. It’s in my development version and the supporter preview. Starting a game from CoffeeFlix first crashed the Wii U Menu; that is fixed and it works for Wii U games on my console. Wii Virtual Console games and games on a USB drive still need testing.",
+    "shipped_in": "2.6.0"
   },
   {
     "id": "radio-favorites",
