@@ -61,10 +61,17 @@ float output_scale();
 
 void begin_frame(Color clear);
 void end_frame();
+// Muted, nothing is drawn (the frame's calls go on, so layout and input run as always, but no geometry reaches the GPU): for the
+// frames in which something opaque is drawn over everything, like the screensaver.
+void set_muted(bool muted);
 void flush();
 // Draws into `target` (a render target texture) from here on, or the window with null. Clears the
 // clip and the batch of the one it leaves: call it between drawing, not inside a clip.
-void set_target(SDL_Texture* target);
+// Deferred target selection is for scopes drawing exclusively through gfx: the
+// SDL target changes only when a nonempty batch is submitted. Direct SDL drawing
+// requires immediate selection. State/clip changes alone do not select a target.
+void set_target(SDL_Texture* target, bool deferred = false);
+uint64_t target_changes();  // actual successful changes made by this renderer
 
 // --- state stacks -----------------------------------------------------------
 void push_clip(const Rect& r);   // intersected with the current clip
@@ -105,6 +112,10 @@ void glow(const Rect& r, Color c);
 // Textured quad. `uv` is in normalized texture coordinates.
 void image(SDL_Texture* tex, const Rect& dst, Color tint = WHITE, float radius = 0,
            const Rect& uv = Rect(0, 0, 1, 1));
+// Textured quad with corner tints, including alpha. Uses the same transform, clip and alpha stacks
+// as image(), so pictures can fade into their backdrop without painting a solid-color veil.
+void image_grad(SDL_Texture* tex, const Rect& dst, Color tl, Color tr, Color bl, Color br,
+                const Rect& uv = Rect(0, 0, 1, 1));
 // The whole texture turned clockwise by `quarter_turns` (0-3) and stretched over `dst`, which is
 // in the turned image's shape (taller than wide for a landscape texture at 1 or 3 turns).
 void image_rotated(SDL_Texture* tex, const Rect& dst, int quarter_turns, Color tint = WHITE, float radius = 0);

@@ -1,4 +1,5 @@
 #include "app/updater.hpp"
+#include "app/app.hpp"
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -89,6 +90,7 @@ std::string g_running;  // the installed APK, which the offered build is compare
 bool g_installing = false;  // the installer has the READY build
 double g_next_install_look = 0;
 #endif
+double g_exit_asked_at = 0;  // when "Install and close" asked the system for the menu (0: not asked)
 bool g_supported = false, g_has_previous = false, g_switch_back = false;
 bool g_declined = false;  // this session: the user said no to this update
 bool g_dev_checked = false;  // this session
@@ -981,6 +983,13 @@ void init() {
 void tick() {
     if (!g_supported) return;
     double now = util::now_seconds();
+    // "Install and close" asked the system for the menu; should it not come within a few seconds, the app ends its own way
+    // (the loop stops, the closing steps run and the update goes in on the way out).
+    if (g_exit_asked_at > 0 && now - g_exit_asked_at > 5.0) {
+        g_exit_asked_at = 0;
+        log_message(LOG_WARNING, "Update", "The system didn't answer in 5 s: closing the app myself");
+        app::quit();
+    }
 #ifdef __ANDROID__
     if (g_installing && now >= g_next_install_look) {
         g_next_install_look = now + 1;
@@ -1085,6 +1094,10 @@ void install_now() {
     store::save_now();
     g_installing = true;
 #else
+    ui::toast(tr("CoffeeFlix closes and goes back to the Wii U Menu. Start it again from there."), ic::SYSTEM_UPDATE);
+    player::close();
+    player::wait_closed(1500);
+    g_exit_asked_at = util::now_seconds();  // tick() closes the app itself if the system doesn't answer
     platform::exit_to_menu();
 #endif
 }
@@ -1096,6 +1109,8 @@ void switch_to_previous() {
     if (!has_previous()) return;
     stop();
     g_switch_back = true;
+    player::close();
+    player::wait_closed(1500);
     platform::exit_to_menu();
 }
 

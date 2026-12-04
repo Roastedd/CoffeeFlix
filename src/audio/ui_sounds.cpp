@@ -156,57 +156,11 @@ Samples subtle_shuffle() {  // Surprise me: a few quick ticks that slow down, th
     return finish(s, -24);
 }
 
-// --- Classic: the beeps CoffeeFlix had -------------------------------------------------------
-
-Samples old_tone(float f0, float f1, float dur, float attack, float decay_pow, float gain, float harmonics = 0.0f) {
-    const int n = (int)(dur * RATE);
-    Samples s(n);
-    float phase = 0;
-    for (int i = 0; i < n; i++) {
-        const float t = (float)i / n;
-        phase += 2 * PI * (f0 + (f1 - f0) * t) / RATE;
-        const float env = std::min(1.0f, (i / (float)RATE) / attack) * std::pow(1.0f - t, decay_pow);
-        s[i] = (std::sin(phase) + harmonics * std::sin(2 * phase) * 0.5f + harmonics * std::sin(3 * phase) * 0.25f) * env * gain;
-    }
-    return s;
-}
-
-Samples classic(Sfx sfx) {
-    Samples s;
-    switch (sfx) {
-        case SFX_MOVE: return old_tone(1850, 1500, 0.035f, 0.002f, 3.0f, 0.22f, 0.3f);
-        case SFX_SELECT:
-        case SFX_SHUFFLE:
-            s = old_tone(620, 640, 0.07f, 0.003f, 2.0f, 0.3f, 0.4f);
-            mix_into(s, old_tone(930, 960, 0.11f, 0.003f, 2.2f, 0.28f, 0.3f), 0.045f);
-            return s;
-        case SFX_BACK:
-            s = old_tone(760, 560, 0.075f, 0.003f, 2.0f, 0.28f, 0.3f);
-            mix_into(s, old_tone(520, 420, 0.09f, 0.003f, 2.4f, 0.22f, 0.2f), 0.04f);
-            return s;
-        case SFX_BUMP: return old_tone(170, 110, 0.09f, 0.002f, 2.5f, 0.45f, 0.6f);
-        case SFX_TOGGLE:
-        case SFX_TOGGLE_OFF: return old_tone(1200, 1300, 0.04f, 0.001f, 2.0f, 0.25f, 0.2f);
-        case SFX_ERROR:
-            s = old_tone(330, 300, 0.1f, 0.003f, 1.5f, 0.3f, 0.5f);
-            mix_into(s, old_tone(260, 240, 0.14f, 0.003f, 1.5f, 0.3f, 0.5f), 0.12f);
-            return s;
-        case SFX_OPEN:
-        case SFX_SPARKLE:
-        default:
-            s = old_tone(523, 530, 0.12f, 0.004f, 2.0f, 0.18f, 0.2f);
-            mix_into(s, old_tone(659, 665, 0.12f, 0.004f, 2.0f, 0.16f, 0.2f), 0.05f);
-            mix_into(s, old_tone(784, 790, 0.18f, 0.004f, 2.2f, 0.14f, 0.2f), 0.1f);
-            return s;
-    }
-}
-
 }  // namespace
 
-int variants(Sfx s, SoundStyle style) { return style == STYLE_SUBTLE && s == SFX_MOVE ? 3 : 1; }
+int variants(Sfx s) { return s == SFX_MOVE ? 3 : 1; }
 
-std::vector<float> render(Sfx s, SoundStyle style, int variant) {
-    if (style == STYLE_CLASSIC) return classic(s);
+std::vector<float> render(Sfx s, int variant) {
     switch (s) {
         case SFX_MOVE: return subtle_move(variant);
         case SFX_SELECT: return subtle_select();

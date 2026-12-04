@@ -110,8 +110,16 @@ FileOp fail(const char* error) {
 
 Kind kind_of(const std::string& name) {
     std::string e = util::file_extension(name);
-    static const char* video[] = {"mp4", "m4v", "mkv", "webm", "avi", "mov", "ts", "m2ts", "mpg", "mpeg", "flv", "3gp"};
-    static const char* audio[] = {"mp3", "m4a", "aac", "flac", "ogg", "opus", "wav", "wv", "alac", "oga", "mka"};
+    {  // a DVD: its image (Name.iso, or Name.iso.001 when cut in pieces) or the VIDEO_TS folder's index file
+        const std::string low = util::lower(name);
+        if (low == "video_ts.ifo" || (low.size() > 8 && low.compare(low.size() - 8, 8, ".iso.001") == 0)) return K_VIDEO;
+    }
+    // What the player can open (FFmpeg's demuxers in tools/build-deps.sh): the usual video files, and the older ones of PC and
+    // phone collections (Windows Media, RealMedia, Flash video, Ogg video, old 3GP, camcorder MPEG).
+    static const char* video[] = {"mp4", "m4v", "mkv", "webm", "avi", "mov", "ts", "m2ts", "mts", "tp", "trp", "mpg", "mpeg", "mpe", "m2v",
+                                  "vob", "dat", "iso", "flv", "f4v", "3gp", "3g2", "wmv", "asf", "divx", "rm", "rmvb", "ogv", "ogm"};
+    static const char* audio[] = {"mp3", "mp2", "mp1", "m4a", "m4b", "aac", "flac", "ogg", "opus", "wav", "wv", "alac", "oga", "mka", "wma",
+                                  "aif", "aiff", "aifc", "ape", "amr", "ac3", "eac3", "dts", "ra"};
     static const char* image[] = {"jpg", "jpeg", "png", "gif", "webp", "bmp"};
     static const char* book[] = {"cbz", "epub"};
     for (auto v : video) if (e == v) return K_VIDEO;
@@ -124,6 +132,50 @@ Kind kind_of(const std::string& name) {
 std::string strip_ext(const std::string& name) {
     size_t dot = name.find_last_of('.');
     return dot == std::string::npos ? name : name.substr(0, dot);
+}
+
+namespace {
+bool all_digits(const std::string& t) {
+    if (t.empty()) return false;
+    for (char ch : t)
+        if (ch < '0' || ch > '9') return false;
+    return true;
+}
+bool is_height(const std::string& t) {  // 720p, 1080p, 2160p
+    return t.size() >= 4 && t.size() <= 5 && t.back() == 'p' && all_digits(t.substr(0, t.size() - 1));
+}
+}  // namespace
+
+std::string display_name(const std::string& name) {
+    std::string s = strip_ext(name);
+    int underscores = 0;
+    for (char ch : s) underscores += ch == '_';
+    if (s.find(' ') == std::string::npos && underscores >= 2)
+        for (char& ch : s)
+            if (ch == '_') ch = ' ';
+    std::vector<std::string> words;
+    std::string cur;
+    for (char ch : s + " ") {
+        if (ch == ' ') {
+            if (!cur.empty()) words.push_back(cur);
+            cur.clear();
+        } else {
+            cur += ch;
+        }
+    }
+    // What a video downloader adds: "YTDown.com YouTube Media <11-character id> ..." in front, "001 1080p" behind.
+    if (words.size() > 4 && words[1] == "YouTube" && words[2] == "Media" && words[0].size() > 4 &&
+        words[0].compare(words[0].size() - 4, 4, ".com") == 0) {
+        size_t cut = words[3].size() == 11 ? 4 : 3;
+        words.erase(words.begin(), words.begin() + cut);
+    }
+    if (words.size() > 2 && is_height(words.back()) && all_digits(words[words.size() - 2]) && words[words.size() - 2].size() <= 3) {
+        words.pop_back();
+        words.pop_back();
+    }
+    std::string out;
+    for (const std::string& w : words) out += (out.empty() ? "" : " ") + w;
+    return out.empty() ? strip_ext(name) : out;
 }
 
 bool is_subtitle_file(const std::string& name) {
@@ -358,6 +410,96 @@ FileOp delete_folder(const std::string& root, const std::string& dir) {
     return r;
 }
 
+namespace {
+
+constexpr int TREE_MAX_ENTRIES = 20000, TREE_MAX_DEPTH = 12;
+
+// Walks `dir`: false when something there is not an ordinary file or folder, or it is too deep or too big to trust.
+bool scan_tree(const std::string& dir, int depth, FolderContents& out, std::vector<std::string>* files) {
+    if (depth > TREE_MAX_DEPTH) return false;
+    DIR* d = opendir(dir.c_str());
+    if (!d) return false;
+    std::vector<std::string> subs;
+    bool ok = true;
+    while (dirent* de = readdir(d)) {
+        const std::string name = de->d_name;
+        if (name == "." || name == "..") continue;
+        const std::string p = util::join_path(dir, name);
+        struct stat st;
+        if (link_stat(p, &st) != 0 || S_ISLNK(st.st_mode)) { ok = false; break; }
+        if (S_ISDIR(st.st_mode)) {
+            subs.push_back(p);
+        } else if (S_ISREG(st.st_mode)) {
+            out.files++;
+            out.bytes += (uint64_t)st.st_size;
+            if (files) files->push_back(p);
+        } else {
+            ok = false;
+            break;
+        }
+        if (out.files + (int)subs.size() + out.folders > TREE_MAX_ENTRIES) { ok = false; break; }
+    }
+    closedir(d);
+    if (!ok) return false;
+    for (const std::string& s : subs) {
+        out.folders++;
+        if (!scan_tree(s, depth + 1, out, files)) return false;
+    }
+    return true;
+}
+
+// Below the top folders only: root/Videos is a top folder (and so are the app's own), root/Videos/Show is not.
+bool deep_enough(const std::string& root, const std::string& dir) {
+    return inside(dir, root) && inside(util::parent_dir(dir), root);  // its parent is below the root too, not the root itself
+}
+
+bool remove_tree(const std::string& dir) {
+    DIR* d = opendir(dir.c_str());
+    if (!d) return false;
+    std::vector<std::string> names;
+    while (dirent* de = readdir(d)) {
+        const std::string name = de->d_name;
+        if (name != "." && name != "..") names.push_back(name);
+    }
+    closedir(d);
+    bool ok = true;
+    for (const std::string& name : names) {
+        const std::string p = util::join_path(dir, name);
+        struct stat st;
+        if (link_stat(p, &st) != 0) { ok = false; continue; }
+        if (S_ISDIR(st.st_mode)) ok = remove_tree(p) && ok;
+        else ok = remove(p.c_str()) == 0 && ok;
+    }
+    return rmdir(dir.c_str()) == 0 && ok;
+}
+
+}  // namespace
+
+FolderContents folder_contents(const std::string& root, const std::string& dir) {
+    FolderContents c;
+    struct stat st;
+    if (!deep_enough(root, dir) || link_stat(dir, &st) != 0 || !S_ISDIR(st.st_mode)) return c;
+    c.ok = scan_tree(dir, 0, c, nullptr);
+    return c;
+}
+
+FileOp delete_folder_tree(const std::string& root, const std::string& dir) {
+    struct stat st;
+    if (!deep_enough(root, dir) || link_stat(dir, &st) != 0 || !S_ISDIR(st.st_mode)) return fail(tr("This can't be deleted here"));
+    FolderContents c;
+    std::vector<std::string> files;
+    if (!scan_tree(dir, 0, c, &files)) return fail(tr("This folder has something in it that can't be deleted here"));
+    if (!remove_tree(dir)) {
+        FileOp r = fail(tr("Couldn't delete everything in it"));
+        r.removed_files = std::move(files);  // some of it may be gone: the screen asks the card again
+        return r;
+    }
+    FileOp r;
+    r.ok = true;
+    r.removed_files = std::move(files);
+    return r;
+}
+
 FileOp make_folder(const std::string& root, const std::string& parent, const std::string& typed) {
     std::string name = util::trim(typed);
     std::string problem = name_problem(name);
@@ -372,6 +514,46 @@ FileOp make_folder(const std::string& root, const std::string& parent, const std
         return fail(tr("Folders can't be made here"));
     if (lexists(target)) return fail(tr("There's already something with that name here"));
     if (mkdir(target.c_str(), 0777) != 0) return fail(tr("Couldn't make the folder"));
+    FileOp r;
+    r.ok = true;
+    r.path = target;
+    return r;
+}
+
+FileOp move_entry(const std::string& root, const Entry& e, const std::string& dest) {
+    const bool is_dir = e.kind == K_DIR;
+    std::string clean_dest = dest;
+    while (clean_dest.size() > 1 && clean_dest.back() == '/') clean_dest.pop_back();
+    std::string clean_root = root;
+    while (clean_root.size() > 1 && clean_root.back() == '/') clean_root.pop_back();
+    struct stat st, ds;
+    if (!inside(e.path, root) || link_stat(e.path, &st) != 0 || S_ISLNK(st.st_mode) ||
+        (is_dir ? !S_ISDIR(st.st_mode) : !S_ISREG(st.st_mode)))
+        return fail(tr("This can't be moved here"));
+    if (is_dir && !deep_enough(root, e.path)) return fail(tr("This folder can't be moved"));
+    if ((clean_dest != clean_root && !inside(clean_dest, root)) || link_stat(clean_dest, &ds) != 0 || !S_ISDIR(ds.st_mode))
+        return fail(tr("It can't be moved there"));
+    if (is_dir && (clean_dest == e.path || inside(clean_dest, e.path))) return fail(tr("A folder can't go inside itself"));
+    const std::string from_dir = util::parent_dir(e.path);
+    if (clean_dest == from_dir) return fail(tr("It is already in this folder"));
+    const std::string target = util::join_path(clean_dest, e.name);
+    const char* exists = tr("There's already something with that name there");
+    if (lexists(target)) return fail(exists);
+    // The subtitle files go along, with the same names.
+    std::vector<std::pair<std::string, std::string>> subs;
+    if (!is_dir) {
+        for (const Sidecar& s : e.subs) {
+            if (!inside(s.path, root) || util::parent_dir(s.path) != from_dir) continue;
+            const std::string to = util::join_path(clean_dest, s.name);
+            if (lexists(to)) return fail(exists);
+            subs.emplace_back(s.path, to);
+        }
+    }
+    if (rename(e.path.c_str(), target.c_str()) != 0) return fail(tr("Couldn't move it"));
+    for (const auto& [from, to] : subs) {
+        struct stat ss;
+        if (link_stat(from, &ss) == 0 && S_ISREG(ss.st_mode)) rename(from.c_str(), to.c_str());
+    }
     FileOp r;
     r.ok = true;
     r.path = target;

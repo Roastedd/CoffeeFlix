@@ -154,6 +154,22 @@ bool show_video_frame(SDL_Texture* tex, const AVFrame* f) {
     return false;
 }
 
+bool has_video_yuv_matrix() {
+#ifdef SDL_WIIU_YUV_MATRIX
+    return true;
+#else
+    return false;
+#endif
+}
+
+bool set_video_yuv_matrix(SDL_Texture* tex, const float* matrix16) {
+#ifdef SDL_WIIU_YUV_MATRIX
+    return SDL_WiiUSetYUVTextureMatrix(tex, matrix16) == 0;
+#else
+    return false;
+#endif
+}
+
 void video_frame_cpu_read(const AVFrame* f) {
     if (!f || f->opaque != &g_tag || !f->buf[0]) return;
     DCInvalidateRange(f->buf[0]->data, f->buf[0]->size);

@@ -1,7 +1,7 @@
 // Small pictures kept on the card for the photos in My Files: the first time a folder of photos is opened each one is
-// decoded and a small JPEG of it written here; every time after, the card shows from those (a few KB each, not a 5 MB
-// photo read and decoded again). Keyed by the file's path, size and date, so a changed photo is made afresh. Only local
-// files; the cache is kept to a few thousand pictures, the oldest dropped first.
+// decoded and a small JPEG of it kept; every time after, the card shows from those (a few KB each, not a 5 MB photo read
+// and decoded again). They live in one file with the videos' stills (core/thumb_pack.hpp), not one file each. Keyed by the
+// file's path and the size shown, valid while its size and date are the same. Only local files.
 #pragma once
 
 #include <SDL2/SDL.h>
@@ -18,8 +18,7 @@ void store(const std::string& path, int max_w, int max_h, SDL_Surface* s);
 // The first `bytes` of a file (empty if it can't be read): enough of a photo for its EXIF.
 std::string read_prefix(const std::string& path, size_t bytes);
 
-// Only for the tests.
-std::string file_name_for(const std::string& path, int max_w, int max_h);
+// Only for the tests: how many pictures the pack may hold.
 void set_limit(size_t files);
 
 }  // namespace thumb_cache

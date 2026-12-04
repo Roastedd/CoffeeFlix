@@ -7,7 +7,7 @@
 #
 #   tools/build-deps.sh                 # Wii U libraries -> deps/install
 #   tools/build-deps.sh --host          # same libraries for the desktop preview -> deps/host
-#   tools/build-deps.sh --host libsmb2  # only the listed libraries (ffmpeg, libsmb2, sdl2)
+#   tools/build-deps.sh --host libsmb2  # only the listed libraries (ffmpeg, libsmb2, sdl2, libmocha)
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -15,7 +15,7 @@ DEPS="$ROOT/deps"
 JOBS="${JOBS:-$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)}"
 HOST=0
 [ "${1:-}" = "--host" ] && { HOST=1; shift; }
-ONLY="${*:-ffmpeg libsmb2 sdl2}"
+ONLY="${*:-ffmpeg libsmb2 sdl2 libmocha}"
 
 if [ $HOST = 1 ]; then
     PREFIX="$DEPS/host"
@@ -37,6 +37,10 @@ LIBSMB2_REV="557e837d3e00636b543f17ba1b9bdf872fa1644d"
 # it bicubic for textures set to SDL_ScaleModeBest).
 SDL2_REPO="https://github.com/devkitPro/SDL.git"
 SDL2_REV="a8f1e43a4a9d70cbae397433e1a3dd40113679aa"
+# libmocha (LGPL-3.0, wiiu-env's, the library Aroma's own tools use): raw reads of the console's USB device through
+# the system's file server, with the Mocha payload that Aroma runs on. For a USB DVD drive the system keeps for itself.
+LIBMOCHA_REPO="https://github.com/wiiu-env/libmocha.git"
+LIBMOCHA_REV="50fefdf8307a875c63bdbdcf6c973779d4ddac92"
 
 mkdir -p "$DEPS/src" "$PREFIX"
 
@@ -99,6 +103,9 @@ build_ffmpeg() {
             --extra-libs="-lmbedtls -lmbedx509 -lmbedcrypto -lz -lwut"
         )
         video_decoders=h264_wiiu,h264,hevc,vp8,vp9,mpeg4,mpeg1video,mpeg2video,mjpeg,png
+        # The older formats of PC and phone collections, all native (LGPL) and standard-definition software decoders:
+        # Windows Media (.wmv/.asf), DivX 3, H.263 (old phone .3gp), Flash video 1, Theora, RealVideo.
+        video_decoders+=,wmv1,wmv2,wmv3,vc1,msmpeg4v1,msmpeg4v2,msmpeg4v3,h263,h263i,flv,theora,rv10,rv20,rv30,rv40
     fi
 
     "$src/configure" --prefix="$PREFIX" \
@@ -114,12 +121,15 @@ build_ffmpeg() {
         --disable-securetransport --disable-xlib \
         --enable-decoder="$video_decoders" \
         --enable-decoder=aac,aac_latm,ac3,eac3,mp3,mp3float,mp2,flac,vorbis,opus,alac,wavpack \
-        --enable-decoder=pcm_s16le,pcm_s16be,pcm_s24le,pcm_s32le,pcm_f32le,pcm_u8 \
+        --enable-decoder=pcm_s16le,pcm_s16be,pcm_s24le,pcm_s32le,pcm_f32le,pcm_u8,pcm_dvd,dca \
+        --enable-decoder=dvdsub \
+        --enable-decoder=wmav1,wmav2,wmapro,amrnb,amrwb,ape,cook,mp1,adpcm_ima_wav,adpcm_ms,adpcm_ima_qt,pcm_alaw,pcm_mulaw,pcm_s24be,pcm_s8 \
         --enable-decoder=subrip,srt,ass,ssa,mov_text,webvtt \
-        --enable-demuxer=mov,matroska,avi,flv,live_flv,mpegts,mpegps,hls,h264,hevc,m4v \
+        --enable-demuxer=mov,matroska,avi,flv,live_flv,mpegts,mpegps,mpegvideo,hls,h264,hevc,m4v \
         --enable-demuxer=mp3,aac,ac3,eac3,flac,ogg,wav,wv,image2 \
+        --enable-demuxer=asf,rm,aiff,ape,amr,amrnb,amrwb,dts,dtshd \
         --enable-demuxer=srt,ass,webvtt,concat \
-        --enable-parser=h264,hevc,vp8,vp9,mpeg4video,mpegvideo,aac,aac_latm,ac3,mpegaudio,flac,vorbis,opus \
+        --enable-parser=h264,hevc,vp8,vp9,mpeg4video,mpegvideo,aac,aac_latm,ac3,mpegaudio,flac,vorbis,opus,dca,dvdsub,h263,vc1,cook,vp3,rv30,rv40 \
         --enable-bsf=h264_mp4toannexb,hevc_mp4toannexb,aac_adtstoasc,extract_extradata \
         --enable-protocol=file,http,https,tcp,tls,hls,crypto,httpproxy,data,rtmp,rtmps
 
@@ -175,8 +185,20 @@ build_sdl2() {
     touch "$stamp"
 }
 
+build_libmocha() {
+    [ $HOST = 1 ] && { echo "libmocha: Wii U only"; return; }
+    local stamp="$(stamp_for libmocha "$LIBMOCHA_REV")"
+    [ -f "$stamp" ] && { echo "libmocha: up to date"; return; }
+    fetch libmocha "$LIBMOCHA_REPO" "$LIBMOCHA_REV"
+    git -C "$DEPS/src/libmocha" clean -fdxq
+    make -C "$DEPS/src/libmocha" -j"$JOBS" dist-bin
+    tar -xjf "$DEPS/src/libmocha"/libmocha-*.tar.bz2 -C "$PREFIX"  # lib/libmocha.a, include/mocha
+    rm -f "$PREFIX"/.libmocha-*
+    touch "$stamp"
+}
+
 for lib in $ONLY; do
-    declare -F "build_$lib" >/dev/null || { echo "Unknown library: $lib (ffmpeg, libsmb2, sdl2)" >&2; exit 1; }
+    declare -F "build_$lib" >/dev/null || { echo "Unknown library: $lib (ffmpeg, libsmb2, sdl2, libmocha)" >&2; exit 1; }
 done
 for lib in $ONLY; do "build_$lib"; done
 echo "Dependencies installed to $PREFIX"

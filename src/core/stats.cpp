@@ -276,7 +276,7 @@ const char* label(const std::string& s) {
     if (s == "youtube") return "YouTube";
     if (s == "jellyfin") return "Jellyfin";
     if (s == "navidrome") return "Navidrome";
-    if (s == "twitch") return "Twitch";
+    if (s == "twitch" || s == "twitch_vod") return "Twitch";
     if (s == "radio") return tr("Radio");
     if (s == "podcast") return tr("Podcasts");
     if (s == "local" || s == "smb" || s == "dlna") return tr("My Media");

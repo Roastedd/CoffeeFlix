@@ -69,6 +69,8 @@ int sockopt_cb(void* big_buffers, curl_socket_t fd, curlsocktype) {
 
 // Counts cancel_running() calls: a transfer that began in an earlier round ends.
 std::atomic<uint32_t> g_cancel_round{0};
+// The app is in the background or closing (set_background): see perform_once and progress_cb.
+std::atomic<bool> g_background{false};
 
 struct Progress {
     const Request* req;
@@ -81,6 +83,12 @@ struct Progress {
 int progress_cb(void* clientp, curl_off_t, curl_off_t, curl_off_t, curl_off_t) {
     auto* p = (Progress*)clientp;
     if (g_cancel_round.load() != p->round) {
+        p->gave_up = true;
+        return 1;
+    }
+    // A request that got past the check in perform_once just as the app left the front (and began in the round after the cancel)
+    // ends here, within a second, instead of running out its timeout with the network taken from the app (GitHub #80).
+    if (g_background && !p->req->connection && !p->req->background_ok) {
         p->gave_up = true;
         return 1;
     }
@@ -208,6 +216,8 @@ Connection::~Connection() {
 std::atomic<bool> g_paused{false};
 void cancel_running() { g_cancel_round++; }
 void set_paused(bool paused) { g_paused = paused; }
+void set_background(bool background) { g_background = background; }
+bool paused() { return g_paused.load(); }
 void set_verify_tls(bool verify) { g_verify = verify; }
 bool verify_tls() { return g_verify; }
 const std::string& ca_bundle() { return g_ca_bundle; }
@@ -232,6 +242,10 @@ Response perform(const Request& req) {
         resp.error = "Network paused";
         return resp;
     }
+    if (g_background && !req.connection && !req.background_ok) {  // the player's stream has a connection of its own
+        resp.error = "App in the background";
+        return resp;
+    }
     const std::string log_url = req.private_url ? "[private URL]" : req.url.substr(0, 96);
     if (req.connection && !req.connection->curl_) req.connection->curl_ = curl_easy_init();
     CURL* curl = req.connection ? (CURL*)req.connection->curl_ : acquire_handle(host_of(req.url));
@@ -253,7 +267,7 @@ Response perform(const Request& req) {
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &sink);
     curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, header_cb);
     curl_easy_setopt(curl, CURLOPT_HEADERDATA, &resp.headers);
-    curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
+    curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, req.follow_redirects ? 1L : 0L);
     curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 12L);  // podcasts' trackers: chains of 8 seen
     curl_easy_setopt(curl, CURLOPT_TIMEOUT, req.timeout);
     curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, std::min(req.timeout, 12L));
@@ -357,6 +371,7 @@ Response perform(const Request& req) {
 
     if (!req.connection) release_handle(curl, host_of(resp.effective_url.empty() ? req.url : resp.effective_url));
 
+    resp.curl_code = (long)rc;
     if (rc != CURLE_OK) {
         bool cancelled = sink.stopped || progress.gave_up || (req.cancel && req.cancel->load());
         if (sink.overflow) resp.error = tr("Response too large");

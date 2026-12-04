@@ -44,14 +44,13 @@ uint64_t g_cb_read_start = 0;
 Uint64 g_cb_time = 0;
 bool g_clock_valid = false;
 
-// sfx: each sound in each style (the tick has three pitches), and what is playing
-std::vector<float> g_sfx[2][SFX_COUNT][3];
+// sfx: each sound (the tick has three pitches), and what is playing
+std::vector<float> g_sfx[SFX_COUNT][3];
 struct Voice { int sfx = -1; int variant = 0; size_t pos = 0; float vol = 1; uint32_t started = 0; };
 Voice g_voices[MAX_VOICES];
 uint32_t g_voice_counter = 0;
 std::atomic<bool> g_sfx_on{true}, g_sfx_ticks{true}, g_sfx_kids{false};
-std::atomic<int> g_sfx_style{STYLE_SUBTLE};
-std::atomic<float> g_sfx_vol{0.7f};
+std::atomic<float> g_sfx_vol{0.5f};
 constexpr int MAX_SFX_VOICES = 3;          // more at once is mud
 constexpr float SUBTLE_MAKEUP = 1.5f;      // the soft set is baked quiet; this is its room above the video's sound
 ui_sounds::TickLimiter g_tick_limiter;
@@ -162,13 +161,12 @@ void callback(void*, Uint8* out_bytes, int len) {
         }
 
         if (g_sfx_on) {
-            const int style = g_sfx_style;
-            const float sv = g_sfx_vol * g_sfx_vol * (g_sfx_kids ? 0.708f : 1.0f) * (style == STYLE_SUBTLE ? SUBTLE_MAKEUP : 1.0f);
+            const float sv = g_sfx_vol * g_sfx_vol * (g_sfx_kids ? 0.708f : 1.0f) * SUBTLE_MAKEUP;
             for (int i = 0; i < frames; i++) {
                 float acc = 0;
                 for (auto& v : g_voices) {
                     if (v.sfx < 0) continue;
-                    const std::vector<float>& s = g_sfx[style][v.sfx][v.variant];
+                    const std::vector<float>& s = g_sfx[v.sfx][v.variant];
                     if (v.pos < s.size()) acc += s[v.pos++] * v.vol;
                     if (v.pos >= s.size()) v.sfx = -1;
                 }
@@ -183,13 +181,11 @@ void callback(void*, Uint8* out_bytes, int len) {
     if (auto tap = g_tap.load()) tap(out, frames);
 }
 
-// --- the interface sounds are made once, in both styles (audio/ui_sounds.cpp) ---------------
+// --- the interface sounds are made once (audio/ui_sounds.cpp) ---------------
 
 void build_sfx() {
-    for (int style = 0; style < 2; style++)
-        for (int s = 0; s < SFX_COUNT; s++)
-            for (int v = 0; v < ui_sounds::variants((Sfx)s, (SoundStyle)style); v++)
-                g_sfx[style][s][v] = ui_sounds::render((Sfx)s, (SoundStyle)style, v);
+    for (int s = 0; s < SFX_COUNT; s++)
+        for (int v = 0; v < ui_sounds::variants((Sfx)s); v++) g_sfx[s][v] = ui_sounds::render((Sfx)s, v);
 }
 
 }  // namespace
@@ -328,12 +324,11 @@ void levels(float out[16]) {
 
 void play(Sfx s, float volume) {
     if (!g_sfx_on || s < 0 || s >= SFX_COUNT) return;
-    const int style = g_sfx_style;
     if (s == SFX_MOVE && !g_sfx_ticks) return;
     std::lock_guard<std::mutex> lk(g_m);
     int variant = 0;
     float vol = volume;
-    if (style == STYLE_SUBTLE) {
+    {
         const double now = (double)SDL_GetTicks() / 1000.0;
         if (s == SFX_MOVE) {  // thinned out when the button is held, and never quite the same twice
             float soften = 0;
@@ -346,7 +341,7 @@ void play(Sfx s, float volume) {
             last_bump = now;
         }
     }
-    if (g_sfx[style][s][variant].empty()) return;
+    if (g_sfx[s][variant].empty()) return;
     // At most three at once: the oldest gives way.
     int active = 0;
     Voice* free_slot = nullptr;
@@ -369,7 +364,6 @@ void play(Sfx s, float volume) {
 }
 
 void set_sfx_enabled(bool on) { g_sfx_on = on; }
-void set_sfx_style(SoundStyle style) { g_sfx_style = style == STYLE_CLASSIC ? STYLE_CLASSIC : STYLE_SUBTLE; }
 void set_sfx_volume(float v) { g_sfx_vol = std::clamp(v, 0.0f, 1.0f); }
 void set_sfx_ticks(bool on) { g_sfx_ticks = on; }
 void set_sfx_kids(bool on) { g_sfx_kids = on; }
