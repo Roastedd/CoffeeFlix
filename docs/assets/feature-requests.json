@@ -327,5 +327,15 @@
       56
     ],
     "status": "proposed"
+  },
+  {
+    "id": "homebrew-in-games",
+    "category": "Games",
+    "title": "Homebrew apps in the Games tab",
+    "summary": "See and start your homebrew apps (.wuhb and .rpx files, like everything in the wiiu/apps folder) from the Games section, next to your Wii U games.",
+    "issues": [
+      90
+    ],
+    "status": "proposed"
   }
 ]
