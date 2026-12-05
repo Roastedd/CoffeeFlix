@@ -13,6 +13,7 @@
 ![Languages: 11](https://img.shields.io/badge/languages-11-blue)
 [![License: PolyForm Noncommercial](https://img.shields.io/badge/license-PolyForm%20NC%201.0.0-orange)](LICENSE.md)
 [![Ko-fi](https://img.shields.io/badge/support-Ko--fi-ff5e5b?logo=ko-fi&logoColor=white)](https://ko-fi.com/ubecatstudio)
+[![PayPal](https://img.shields.io/badge/support-PayPal-003087?logo=paypal&logoColor=white)](https://www.paypal.me/katsupop)
 
 [**Website**](https://roastedd.github.io/CoffeeFlix/) ·
 [**Download**](https://github.com/Roastedd/CoffeeFlix/releases/latest) ·
@@ -173,7 +174,7 @@ The interface text is English in the code, wrapped in `tr("...")`, and each lang
 
 ## Support
 
-CoffeeFlix is free and made in my spare time. If it's become part of your Wii U setup and you'd like to say thanks, you can [support it on Ko-fi](https://ko-fi.com/ubecatstudio). Bug reports and ideas in the [issues](https://github.com/Roastedd/CoffeeFlix/issues) help just as much.
+CoffeeFlix is free and made in my spare time. If it's become part of your Wii U setup and you'd like to say thanks, you can [support it on Ko-fi](https://ko-fi.com/ubecatstudio) or [chip in via PayPal](https://www.paypal.me/katsupop). Bug reports and ideas in the [issues](https://github.com/Roastedd/CoffeeFlix/issues) help just as much.
 
 ## License
 
