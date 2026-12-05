@@ -11,13 +11,6 @@
       "status": "in-progress"
     },
     {
-      "feature_id": "radio-favorites",
-      "platforms": [
-        "Wii U"
-      ],
-      "stage": "in-testing"
-    },
-    {
       "feature_id": "usb-drives",
       "platforms": [
         "Wii U"

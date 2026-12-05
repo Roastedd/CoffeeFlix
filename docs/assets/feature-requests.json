@@ -122,7 +122,7 @@
     ],
     "status": "shipped",
     "since": "2026-11-04",
-    "reply": "Signing in with a code from your phone works, and your followed channels show up, including after a restart. Channel points are the hard part: Twitch refused the app’s request to even look at a points balance, so I can’t promise earning or claiming them.",
+    "reply": "Released in 2.6.0. Signing in with a code from your phone works, and your followed channels show up, including after a restart. Channel points are the hard part: Twitch refused the app’s request to even look at a points balance, so I can’t promise earning or claiming them.",
     "shipped_in": "2.6.0"
   },
   {
@@ -140,7 +140,7 @@
     ],
     "status": "shipped",
     "since": "2026-11-05",
-    "reply": "Past broadcasts play and pick up where you left off on my Wii U. Chat with emotes, bigger text and an on-screen keyboard is built, and I’m still testing it on the console. Polls and predictions aren’t started.",
+    "reply": "Released in 2.6.0. Past broadcasts play and pick up where you left off on my Wii U. Chat with emotes, bigger text and an on-screen keyboard is in, but it still needs more testing on the console. Polls and predictions aren’t started.",
     "shipped_in": "2.6.0"
   },
   {
@@ -171,7 +171,7 @@
     "issues": [],
     "status": "shipped",
     "since": "2026-10-28",
-    "reply": "Disc images and VIDEO_TS folders are in the supporter preview, and a test film played smoothly on a Wii U. Next is more testing with disc images made from burned discs.",
+    "reply": "Released in 2.6.0. Disc images and VIDEO_TS folders play from My Media, and a test film played smoothly on a Wii U. Next is more testing with images made from burned discs.",
     "shipped_in": "2.6.0"
   },
   {
@@ -277,7 +277,7 @@
     ],
     "status": "shipped",
     "since": "2026-11-08",
-    "reply": "Added to the Wii U build and played from start to finish in a Wii U emulator. The console’s processor plays these, so they’re best at standard definition. HEVC (H.265), VP9 and AV1 are still too heavy for the Wii U.",
+    "reply": "Released in 2.6.0. Played from start to finish in a Wii U emulator. The console’s processor plays these, so they’re best at standard definition. HEVC (H.265), VP9 and AV1 are still too heavy for the Wii U.",
     "shipped_in": "2.6.0"
   },
   {
@@ -292,7 +292,7 @@
     ],
     "status": "shipped",
     "since": "2026-11-01",
-    "reply": "A community pull request (#53) added this. It’s in my development version and the supporter preview. Starting a game from CoffeeFlix first crashed the Wii U Menu; that is fixed and it works for Wii U games on my console. Wii Virtual Console games and games on a USB drive still need testing.",
+    "reply": "Released in 2.6.0. A community pull request (#53) added this. Starting a game from CoffeeFlix first crashed the Wii U Menu; that is fixed and it works for Wii U games on my console. Wii Virtual Console games and games on a USB drive still need testing.",
     "shipped_in": "2.6.0"
   },
   {
@@ -308,9 +308,10 @@
       "Stations such as LBC, Capital and Classic FM connect instead of timing out",
       "Lists open at once, and station logos are kept for next time"
     ],
-    "status": "in-progress",
+    "status": "shipped",
     "since": "2026-11-04",
-    "reply": "In the supporter preview now."
+    "reply": "Released in 2.6.0. Keep your own favorite stations, add one by its stream address, jump back to what you played lately, and listen to BBC local radio.",
+    "shipped_in": "2.6.0"
   },
   {
     "id": "romm-client",
