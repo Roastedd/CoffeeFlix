@@ -23,6 +23,7 @@
 #include "core/lock.hpp"
 #include "services/kids.hpp"
 #include "core/store.hpp"
+#include "core/thumb_pack.hpp"
 #include "core/util.hpp"
 #include "logger/logger.hpp"
 #include "platform/platform.hpp"
@@ -34,6 +35,7 @@
 #include "services/navidrome.hpp"
 #include "services/spotify/spotify.hpp"
 #include "services/yt_account.hpp"
+#include "services/twitch_account.hpp"
 #include "services/yt_recs.hpp"
 #include "screens/youtube_common.hpp"
 #include "ui/ui.hpp"
@@ -460,7 +462,7 @@ private:
     Page page_;
 };
 
-// Developers: every interface sound on its own, the held D-pad, and the two sets side by side. Not translated.
+// Developers: every interface sound on its own, and the held D-pad. Not translated.
 class SoundTestScreen : public app::Screen {
 public:
     app::Section section() const override { return app::SEC_SETTINGS; }
@@ -483,8 +485,8 @@ public:
             return hit;
         };
         const sound_settings::Mode m = sound_settings::mode();
-        if (row("style", "Set", m == sound_settings::OFF ? "Off" : m == sound_settings::CLASSIC ? "Classic" : "Subtle", true))
-            sound_settings::set_mode((sound_settings::Mode)(((int)m + 1) % 3));
+        if (row("style", "Set", m == sound_settings::OFF ? "Off" : "On", true))
+            sound_settings::set_mode(m == sound_settings::OFF ? sound_settings::SUBTLE : sound_settings::OFF);
         struct S { const char* key; const char* label; audio::Sfx sfx; };
         const S sounds[] = {{"move", "Move", audio::SFX_MOVE}, {"select", "Select", audio::SFX_SELECT}, {"back", "Back", audio::SFX_BACK},
                             {"bump", "Edge", audio::SFX_BUMP}, {"on", "Switch on", audio::SFX_TOGGLE}, {"off", "Switch off", audio::SFX_TOGGLE_OFF},
@@ -595,9 +597,8 @@ public:
                 Id iid = id(g, "sounds");
                 float top = row_h(64);
                 const sound_settings::Mode m = sound_settings::mode();
-                const char* names[] = {N_("Subtle"), N_("Classic"), N_("Off")};
-                if (value_row(iid, Rect(x0, top, w, 64), tr("Interface sounds"), tr(names[(int)m]), ic::VOLUME_UP, g)) {
-                    sound_settings::set_mode((sound_settings::Mode)(((int)m + 1) % 3));
+                if (value_row(iid, Rect(x0, top, w, 64), tr("Interface sounds"), m == sound_settings::OFF ? tr("Off") : tr("On"), ic::VOLUME_UP, g)) {
+                    sound_settings::set_mode(m == sound_settings::OFF ? sound_settings::SUBTLE : sound_settings::OFF);
                     sound_settings::preview();
                 }
                 track(iid, top, 64);
@@ -849,6 +850,14 @@ public:
         }
         if (in(ACCOUNTS)) {
             {
+                const Id iid = id(g, "twitch_account");
+                const float top = row_h(64);
+                const std::string account = twitch_account::signed_in() ? twitch_account::name() : std::string(tr("Not signed in (optional)"));
+                if (value_row(iid, Rect(x0, top, w, 64), "Twitch", account.c_str(), ic::ACCOUNT_CIRCLE, g))
+                    twitch_account_menu();
+                track(iid, top, 64);
+            }
+            {
                 Id iid = id(g, "jf");
                 float top = row_h(64);
                 const jellyfin::Account& a = jellyfin::account();
@@ -903,6 +912,29 @@ public:
                 if (value_row(iid, Rect(x0, top, w, 64), tr("Clear watch history"), v.c_str(), ic::HISTORY, g) && n) {
                     store::resume_clear();
                     toast(tr("Watch history cleared"), ic::DELETE);
+                }
+                track(iid, top, 64);
+            }
+            {
+                Id iid = id(g, "showthumbs");
+                float top = row_h(82);
+                bool v = thumb_pack::enabled();
+                if (toggle_row(iid, Rect(x0, top, w, 82), tr("Show thumbnails"),
+                               tr("Previews in My Media. Old ones are dropped after a month."), &v, g, F_WRAP))
+                    thumb_pack::set_enabled(v);
+                track(iid, top, 82);
+            }
+            {   // The small pictures of photos and videos in My Media: one file, made again as needed.
+                Id iid = id(g, "thumbs");
+                float top = row_h(64);
+                static double looked = -100;
+                static uint64_t size = 0;
+                if (util::now_seconds() - looked > 2) { looked = util::now_seconds(); size = thumb_pack::bytes(); }
+                std::string v = size > 0 ? util::format_bytes(size) : tr("Empty");
+                if (value_row(iid, Rect(x0, top, w, 64), tr("Clear thumbnails"), v.c_str(), ic::IMAGE, g) && size > 0) {
+                    thumb_pack::clear();
+                    looked = -100;
+                    toast(tr("Thumbnails cleared. They are made again as you browse."), ic::DELETE);
                 }
                 track(iid, top, 64);
             }
@@ -1080,6 +1112,13 @@ public:
                 track(iid, top, 82);
             }
 #endif
+            if (updater::developer()) {  // not translated: developers only
+                Id iid = id(g, "stablab");
+                float top = row_h(64);
+                if (value_row(iid, Rect(x0, top, w, 64), "Stability lab", "What does a console that stops all at once not like?", ic::SETTINGS, g))
+                    app::push(make_stability_lab());
+                track(iid, top, 64);
+            }
             if (updater::developer() && platform::has_pad_outputs()) {  // not translated: developers only
                 Id iid = id(g, "padlab");
                 float top = row_h(64);
@@ -1177,7 +1216,7 @@ private:
                 const store::Profile p = store::profile(store::active_profile());
                 return !p.name.empty() ? p.name : std::string(tr("Main"));
             }
-            case ACCOUNTS: return tr("Jellyfin, Navidrome, history");
+            case ACCOUNTS: return tr("Jellyfin, Navidrome, Twitch, history");
             case NETWORK: return tr("Connection");
             case ABOUT: return tr("Updates, logs, licenses");
             default: return "";

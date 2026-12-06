@@ -26,6 +26,7 @@
 #include "screens/end_card.hpp"
 #include "screens/screens.hpp"
 #include "screens/youtube_common.hpp"
+#include "services/yt_feed_cache.hpp"
 #include "services/yt_account.hpp"
 #include "services/yt_recs.hpp"
 #include "ui/ui.hpp"
@@ -47,8 +48,39 @@ void Feed::load() {
     if (loading || loaded) return;
     loading = true;
     auto f = fetch;
-    scope.run<youtube::Results>([f] { return f(""); }, [this](youtube::Results r) {
-        res = std::move(r);
+    const std::string key = cache_key.empty() ? std::string() : store::active_profile() + "|" + cache_key;
+    auto fresh = std::make_shared<std::atomic<bool>>(false);  // the new answer came: the kept one is no longer wanted
+    if (!key.empty()) {
+        // What was kept, from a worker (the card isn't read on the main thread), shown until the network answers.
+        scope.run<youtube::Results>([key] {
+            youtube::Results kept;
+            int64_t age = 0;
+            if (!yt_feed_cache::load(key, kept, age)) kept = youtube::Results();
+            return kept;
+        }, [this, fresh](youtube::Results kept) {
+            if (fresh->load() || kept.items.empty() || !res.items.empty()) return;
+            res = std::move(kept);
+            stale = true;
+            loaded = true;  // shelves show it; `loading` stays on until the new one is in
+        });
+    }
+    const double began = util::now_seconds();
+    scope.run<youtube::Results>([f, key, began] {
+        youtube::Results r = f("");
+        if (!key.empty() && r.ok && !r.items.empty()) yt_feed_cache::save(key, r);
+        const double took = util::now_seconds() - began;
+        if (took > 5.0) log_message(LOG_WARNING, "YouTube", "A shelf (%s) took %.1f s: %zu videos%s", key.empty() ? "uncached" : key.c_str(), took,
+                                    r.items.size(), r.error.empty() ? "" : (" (" + r.error + ")").c_str());
+        return r;
+    }, [this, fresh](youtube::Results r) {
+        fresh->store(true);
+        // A failed answer doesn't wipe a shelf that is already showing last time's.
+        if (stale && r.items.empty() && !r.error.empty()) {
+            // keep what is shown
+        } else {
+            res = std::move(r);
+        }
+        stale = false;
         loading = false;
         loaded = true;
     });
@@ -158,6 +190,7 @@ public:
     // The GamePad remote: the video on the TV and its controls on the GamePad, until it ends (then the
     // card with the next video is the GamePad's, with the TV black).
     bool tv_scene() const override { return player::state() != player::ENDED && video_ && video_->tv_scene(); }
+    bool redraws_pad_background() const override { return tv_scene() && video_->redraws_pad_background(); }
     void on_enter() override { if (video_) video_->on_enter(); }
     bool on_back() override { return player::state() != player::ENDED && video_ && video_->on_back(); }
     void frame() override {

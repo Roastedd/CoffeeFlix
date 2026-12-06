@@ -1,4 +1,6 @@
 #include "player/probe.hpp"
+#include "storage/volumes.hpp"
+#include "player/dvd.hpp"
 
 extern "C" {
 #include <libavcodec/avcodec.h>
@@ -55,12 +57,15 @@ const int32_t* display_matrix(const AVStream* st) {
 #endif
 }
 
-// The sound decoders the Wii U build has.
+// The sound decoders the Wii U build has (tools/build-deps.sh: keep in step).
 bool audio_decodable(const std::string& codec) {
-    static const char* const names[] = {"aac", "ac3", "eac3", "mp3", "mp2", "flac", "vorbis", "opus", "alac", "wavpack"};
+    static const char* const names[] = {"aac", "ac3", "eac3", "dts", "mp3", "mp2", "mp1", "flac", "vorbis", "opus", "alac", "wavpack",
+                                        "wmav1", "wmav2", "wmapro", "amr_nb", "amr_wb", "ape", "cook", "adpcm_ms", "adpcm_ima_wav",
+                                        "adpcm_ima_qt", "pcm_s16le", "pcm_s16be", "pcm_s24le", "pcm_s24be", "pcm_s32le", "pcm_f32le",
+                                        "pcm_u8", "pcm_s8", "pcm_alaw", "pcm_mulaw", "pcm_dvd"};
     for (const char* n : names)
         if (codec == n) return true;
-    return util::starts_with(codec, "pcm_");
+    return false;
 }
 
 MediaInfo read_info(const std::string& path) {
@@ -70,7 +75,8 @@ MediaInfo read_info(const std::string& path) {
     AVDictionary* opts = nullptr;
     av_dict_set(&opts, "probesize", "2097152", 0);
     av_dict_set(&opts, "analyzeduration", "2000000", 0);
-    int r = avformat_open_input(&fmt, path.c_str(), nullptr, &opts);
+    const bool disc = dvd_is_disc_path(path);  // a DVD: its film, through the disc reader
+    int r = disc ? dvd_open_input(&fmt, path, &opts) : avformat_open_input(&fmt, storage::ffmpeg_name(path).c_str(), nullptr, &opts);
     av_dict_free(&opts);
     if (r < 0) return m;
     // The decoders it opens to fill in the details: one thread each, and no loop filter.
@@ -82,9 +88,11 @@ MediaInfo read_info(const std::string& path) {
     r = avformat_find_stream_info(fmt, stream_opts.empty() ? nullptr : stream_opts.data());
     for (AVDictionary*& d : stream_opts) av_dict_free(&d);
     if (r < 0) {
-        avformat_close_input(&fmt);
+        if (disc) dvd_close_input(&fmt);
+        else avformat_close_input(&fmt);
         return m;
     }
+    dvd_io_describe(fmt);
     m.ok = true;
 
     int v = av_find_best_stream(fmt, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
@@ -135,7 +143,8 @@ MediaInfo read_info(const std::string& path) {
     }
     m.audio_codec = !played.empty() ? played : first;
     if (fmt->duration > 0) m.duration = fmt->duration / (double)AV_TIME_BASE;
-    avformat_close_input(&fmt);
+    if (disc) dvd_close_input(&fmt);
+    else avformat_close_input(&fmt);
     return m;
 }
 
@@ -336,7 +345,12 @@ void judge(MediaInfo& m) {
     }
 #endif
     bool h264 = vc == "h264";
-    bool software_sd = (vc == "mpeg4" || vc == "mpeg1video" || vc == "mpeg2video") && (int64_t)m.width * m.height <= 720 * 576;
+    // Software decoders that keep up at standard definition: MPEG-1/2/4 and the older codecs of PC and phone collections.
+    static const char* const software[] = {"mpeg4", "mpeg1video", "mpeg2video", "wmv1", "wmv2", "wmv3", "vc1", "msmpeg4v1", "msmpeg4v2",
+                                           "msmpeg4v3", "h263", "h263p", "flv1", "theora", "rv10", "rv20", "rv30", "rv40"};
+    bool software_codec = false;
+    for (const char* c : software) software_codec = software_codec || vc == c;
+    bool software_sd = software_codec && (int64_t)m.width * m.height <= 720 * 576;
     // Upright or on its side alike: a 1080x1920 phone video is as big as 1080p.
     int long_side = std::max(m.width, m.height), short_side = std::min(m.width, m.height);
     if (m.hdr) return set(Verdict::CONVERT, tr("HDR video needs conversion"));
@@ -368,7 +382,9 @@ std::string codec_label(const std::string& name) {
         {"eac3", "E-AC-3"}, {"mp3", "MP3"}, {"mp2", "MP2"}, {"flac", "FLAC"}, {"vorbis", "Vorbis"},
         {"opus", "Opus"}, {"alac", "ALAC"}, {"wavpack", "WavPack"}, {"dts", "DTS"}, {"truehd", "TrueHD"},
         {"mlp", "MLP"}, {"wmav1", "WMA"}, {"wmav2", "WMA"}, {"wmapro", "WMA Pro"}, {"amr_nb", "AMR"},
-        {"amr_wb", "AMR-WB"},
+        {"amr_wb", "AMR-WB"}, {"flv1", "Flash Video"}, {"rv10", "RealVideo"}, {"rv20", "RealVideo"}, {"rv30", "RealVideo"},
+        {"rv40", "RealVideo"}, {"msmpeg4v1", "DivX 3"}, {"msmpeg4v2", "DivX 3"}, {"cook", "RealAudio"}, {"ape", "Monkey's Audio"},
+        {"h263p", "H.263"}, {"adpcm_ms", "ADPCM"}, {"adpcm_ima_wav", "ADPCM"}, {"adpcm_ima_qt", "ADPCM"},
     };
     for (const auto& l : labels)
         if (name == l[0]) return l[1];

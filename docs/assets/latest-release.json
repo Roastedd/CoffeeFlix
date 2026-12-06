@@ -1,9 +1,12 @@
 {
-  "version": "2.5.7",
-  "url": "https://github.com/Roastedd/CoffeeFlix/releases/tag/v2.5.7",
+  "version": "2.6.0",
+  "url": "https://github.com/Roastedd/CoffeeFlix/releases/tag/v2.6.0",
   "highlights": [
-    "A small update with bug fixes only.",
-    "Fixes connection timeouts on some home networks when playing Jellyfin videos or Navidrome music."
+    "DVD playback: play your own disc images (.iso, including split images) and VIDEO_TS folders from My Media, with a title picker, chapters, subtitles and the audio language you choose. Discs with copy protection are not played, and the app says so.",
+    "Your Wii U games: a Games section for the games installed on your console, with their pictures and a Recently played row on Home (thanks to siahisaforker for the first version).",
+    "Radio: keep your own favorites (a heart on the Now Playing screen, or add your own station with a name and a stream address), a Recently played shelf, BBC local radio and BBC stations that play in the UK, Global Radio stations such as LBC, Capital and Classic FM no longer time out, and every radio and stream connects faster.",
+    "Twitch: sign in, see the channels you follow, watch live channels and past broadcasts, and chat with a new on-screen keyboard.",
+    "More kinds of files play: older and less common video and music files, such as Windows Media, old phone videos, Flash video and RealMedia."
   ],
-  "note": "Thanks for voting, and keep the ideas coming."
+  "note": "From this board: DVD playback, Your Wii U games in CoffeeFlix, Play more kinds of files, Twitch account and channel points and Watch more on Twitch. Thanks for voting, and keep the ideas coming."
 }

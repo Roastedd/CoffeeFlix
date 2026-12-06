@@ -66,6 +66,7 @@ void sender() {
             r.timeout = stopping ? 2 : 4;
             r.max_bytes = 4096;
             r.cancel = &g_cancel;
+            r.background_ok = true;  // the log of HOME and of closing is what it is for
             http::Response res = http::perform(r);
             ok = res.ok();
             if (ok) {

@@ -169,14 +169,7 @@ float video_shelf(Id sid, float x, float y, const std::string& title, Feed& f, P
     return h;
 }
 
-void prompt_search() {
-    prompt_text(tr("Search YouTube"), "", tr("Search YouTube"), [](std::string q) {
-        if (q.empty()) return;
-        store::add_recent_search("youtube", q);
-        yt_recs::on_search(q);
-        app::push(search_results(q));
-    });
-}
+void prompt_search() { app::push(yt::make_search_page()); }
 
 // --- discover -------------------------------------------------------------------------------
 // Shelves picked from what was watched and searched on this console: videos like the ones you
@@ -261,7 +254,7 @@ public:
                 float w = text::measure(font::small_bold, name) + 58;
                 if (cx + w > W - 60) break;
                 if (chip(id(chips, (int64_t)i), Rect(cx, y, w, 42), name.c_str(), false, chips, ic::SEARCH))
-                    app::push(search_results(interests_[i]));
+                    app::push(yt::make_search_results(interests_[i]));
                 cx += w + 12;
             }
             y += 70;
@@ -321,15 +314,18 @@ public:
         trending_.fetch = [](const std::string& c) {
             return c.empty() ? youtube::trending() : youtube::Results();
         };
+        trending_.cache_key = "trending";
         trending_.load();
         for (auto& tp : youtube::topics()) {
             auto f = std::make_unique<Feed>();
             std::string q = tp.query, name = tp.name;  // the English name: how yt_recs knows the topic
             f->fetch = [name, q](const std::string& c) { return c.empty() ? yt_recs::topic_feed(name, q) : youtube::Results(); };
+            f->cache_key = "topic:" + name;
             topic_feeds_.push_back(std::move(f));
         }
         load_subscriptions();
         foryou_.fetch = [](const std::string& c) { return yt::for_you(c); };
+        foryou_.cache_key = "foryou";
         load_for_you();
         later_ = yt::watch_later();
     }
@@ -534,6 +530,7 @@ private:
                     subs_key_ = subs_key();
                 });
             subs_.fetch = [](const std::string& c) { return youtube::account_subscriptions(c); };
+            subs_.cache_key = "subs:account";
             subs_.reload();
             return;
         }
@@ -553,6 +550,9 @@ private:
             if (r.items.size() > 40) r.items.resize(40);
             return r;
         };
+        std::string joined;
+        for (const std::string& id : ids) joined += id + ",";
+        subs_.cache_key = "subs:" + std::to_string(util::hash64(joined));  // its own copy for each set of channels
         subs_.reload();
     }
 
@@ -572,7 +572,5 @@ private:
 }  // namespace
 
 std::unique_ptr<app::Screen> make_youtube() { return std::make_unique<YouTubeScreen>(); }
-
-std::unique_ptr<app::Screen> make_youtube_search(const std::string& q) { return search_results(q); }
 
 }  // namespace screens

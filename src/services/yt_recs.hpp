@@ -22,6 +22,10 @@ bool has_profile();
 // Bumped by every signal, so screens know when to rebuild their feed.
 int version();
 void reset();
+// Takes searches back out of what was learned: the searches themselves and the words they taught (the "Try searching for"
+// ideas and the For you feed are built from those words). `queries` are the ones forgotten (also dropped from the list kept
+// here); `everything` forgets every search kept here as well. Words from watched videos that match a forgotten word go with it.
+void forget_searches(const std::vector<std::string>& queries, bool everything);
 
 // Builds the feed. Blocks on the network: run it on a task thread.
 youtube::Results for_you();

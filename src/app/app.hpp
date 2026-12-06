@@ -22,6 +22,10 @@ public:
     // for the GamePad, and the TV stays black. This describes the screen's capability,
     // independent of the selected view, so automatic view selection has no circular dependency.
     virtual bool tv_scene() const { return false; }
+    // In a split playback scene, the awake GamePad is fully overwritten with an
+    // opaque background before any controls. Only such screens may skip its
+    // otherwise necessary stale-picture clear. Sleeping/other scenes still clear.
+    virtual bool redraws_pad_background() const { return false; }
     virtual bool draws_background() const { return false; }
     virtual Section section() const { return SEC_NONE; }
     // Content area left edge when the rail is shown.

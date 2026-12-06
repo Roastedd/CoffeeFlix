@@ -27,6 +27,10 @@ void end();
 // screensaver draws the clock instead.
 bool draw(float seconds, float dt);
 
+// While a picture is changing (or one is being waited for) the frame wants 30 pictures a second; between changes the slow drift is
+// drawn only about 12 times a second, which is all it takes to look smooth and leaves the GPU nearly idle for hours.
+bool needs_fast_frames();
+
 // For the tests: the Ken Burns drift of a picture at `t` seconds into its time, 0..1 of the way, as a scale and a pan.
 struct Drift { float scale, pan_x, pan_y; };
 Drift drift_for(const std::string& path, float t, float duration, bool still);

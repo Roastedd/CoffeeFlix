@@ -6,6 +6,7 @@
 #include <string>
 #include <vector>
 
+#include "app/updater.hpp"
 #include "core/i18n.hpp"
 #include "core/tasks.hpp"
 #include "core/util.hpp"
@@ -105,8 +106,9 @@ private:
     }
     void Open(const Game& game) {
         if (!game.wii) {
-            show_menu(game.name, game.usb ? tr("Installed on USB") : tr("Installed on internal memory"),
-                {{tr("Start game"), ic::GAMEPAD, [game] { game_library::launch(game, 1); }}});
+            std::vector<MenuItem> choices;
+            choices.push_back({tr("Start game"), ic::GAMEPAD, [game] { game_library::launch(game, 1); }});
+            show_menu(game.name, game.usb ? tr("Installed on USB") : tr("Installed on internal memory"), std::move(choices));
             return;
         }
         std::vector<MenuItem> choices;
@@ -114,6 +116,9 @@ private:
         choices.push_back({tr("TV only"), ic::TV, [game] { game_library::launch(game, 1); }});
         choices.push_back({tr("TV and GamePad screen"), ic::GAMEPAD, [game] { game_library::launch(game, 2); }});
         choices.push_back({tr("GamePad screen only"), ic::GAMEPAD, [game] { game_library::launch(game, 3); }});
+        // For trying how a Wii VC game is best asked for (developer updates only).
+        if (updater::dev_unlocked())
+            choices.push_back({"TV only, by its path (a test)", ic::TV, [game] { game_library::launch(game, 1, true); }});
         show_menu(game.name, tr("Wii VC - choose your play mode"), std::move(choices));
     }
     bool loaded_ = false;

@@ -3,7 +3,7 @@
 // counters, how far the logging has got, and for each thread whether it runs or waits, where it
 // stopped, and which lock it waits for and who holds it. It allocates nothing and waits for no
 // lock of the app's, so it goes on writing when the logging, the downloads or the main loop are
-// what's stuck. The last three records stay in the file. A clean end deletes it; if the next start
+// what's stuck. The last five records stay in the file. A clean end deletes it; if the next start
 // finds it, the last run stopped some other way, and its records go into that run's log.
 #pragma once
 

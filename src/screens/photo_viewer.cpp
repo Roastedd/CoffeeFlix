@@ -570,7 +570,7 @@ private:
         const int nv = platform::volumes(vols, 8);
         for (int i = 0; i < nv; i++)
             if (vols[i].path != platform::media_root()) o.roots.push_back(vols[i].path);
-        o.skip_top = {"wiiu", "System Volume Information", "$RECYCLE.BIN"};
+        o.skip_top = media::default_skip_top();
         o.scope = media::SURPRISE_MUSIC;
         o.seconds = 3;
         o.seed = (uint64_t)(util::now_seconds() * 1e6);

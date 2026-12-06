@@ -3,6 +3,8 @@
 #include <sys/stat.h>
 
 #include <algorithm>
+#include <map>
+#include <set>
 #include <cmath>
 #include <unordered_map>
 
@@ -14,6 +16,8 @@
 #include "gfx/anim.hpp"
 #include "gfx/images.hpp"
 #include "platform/platform.hpp"
+#include "platform/usb_drive.hpp"
+#include "platform/usb_storage.hpp"
 #include "player/probe.hpp"
 #include "player/thumbnailer.hpp"
 #include "screens/media_actions.hpp"
@@ -30,7 +34,7 @@ namespace {
 using namespace ui;
 using namespace media;  // Entry, kinds, sorting and opening (shared with the SMB browser)
 
-constexpr int IC_SORT = 0xe164, IC_NEW_FOLDER = 0xe2cc;  // Material Icons: sort, create_new_folder
+constexpr int IC_SORT = 0xe164, IC_NEW_FOLDER = 0xe2cc, IC_MOVE = 0xe9a1;  // Material Icons: sort, create_new_folder, drive_file_move
 
 struct Listing {
     std::vector<Entry> entries;
@@ -127,7 +131,7 @@ void move_resume_points(const std::string& from, const std::string& to, bool fol
         else if (folder && util::starts_with(r.id, from + "/")) id = to + r.id.substr(from.size());
         else continue;
         store::resume_remove("local", r.id);
-        if (!folder) r.title = strip_ext(util::file_name(to));
+        if (!folder) r.title = display_name(util::file_name(to));
         r.id = id;
         store::resume_save(r);
     }
@@ -264,7 +268,146 @@ private:
     tasks::Scope scope_;
 };
 
+// --- where to move a file or folder -----------------------------------------------------------------
+
+// A page of folders to walk through: A opens one, "Move here" puts the file or folder in the one on show. Starts where the
+// item is. A folder can't be moved into itself, and the app's own folders (like thumbs) aren't offered.
+class MovePicker : public app::Screen {
+public:
+    MovePicker(Entry e, std::string start, std::function<void(const std::string&)> done)
+        : e_(std::move(e)), done_(std::move(done)) {
+        go(std::move(start));
+    }
+
+    app::Section section() const override { return app::SEC_MEDIA; }
+
+    void frame() override {
+        const Theme& t = theme();
+        const float x0 = content_x(), w = std::min(W - x0 - 60.0f, 900.0f);
+        const std::string root = platform::media_root();
+        Id g = id("move_picker");
+        page_.begin(id(g, "page"));
+        float y = page_.y(48);
+        text::draw(font::display, x0, y, tr("Move"), t.text);
+        y += 70;
+        text::draw_fit(font::body_bold, x0, y, w, display_name(e_.name), t.text);
+        y += 36;
+        {
+            std::string shown = same_dir(dir_, root) ? std::string(tr("CoffeeFlix folder")) : dir_.substr(root.size() + (root.back() == '/' ? 0 : 1));
+            text::draw_fit(font::body, x0, y, w, util::fmt(tr("To: %s"), shown.c_str()), t.text2);
+        }
+        y += 50;
+        const bool same = same_dir(dir_, util::parent_dir(e_.path));
+        if (same) {
+            text::draw(font::small, x0, y + 14, tr("It is already in this folder"), t.text3);
+        } else if (button(id(g, "here"), Rect(x0, y, 300, 52), tr("Move here"), IC_MOVE, BTN_PRIMARY, g, F_DEFAULT)) {
+            auto done = done_;
+            const std::string dest = dir_;
+            app::pop();
+            if (done) done(dest);
+            return;
+        }
+        if (button(id(g, "newfolder"), Rect(x0 + 316, y, 260, 52), tr("New folder"), IC_NEW_FOLDER, BTN_NORMAL, g)) ask_new_folder();
+        if (focus_pending_ && !loading_) {  // in a new folder: on "Move here", the thing most often wanted
+            set_focus(id(g, same ? "newfolder" : "here"));
+            focus_pending_ = false;
+        }
+        y += 74;
+        if (!same_dir(dir_, root)) {
+            const Id iid = id(g, "up");
+            if (value_row(iid, Rect(x0, y, w, 60), tr("Up one level"), "", ic::ARROW_BACK, g, F_WRAP)) {
+                go(util::parent_dir(dir_));
+                return;
+            }
+            if (focused() == iid) page_.focus_range(y + page_.scroll() - 40, y + 60 + page_.scroll() + 20);
+            y += 68;
+        }
+        if (loading_) {
+            loading_indicator(x0 + 30, y + 40);
+            y += 90;
+        } else if (folders_.empty()) {
+            text::draw(font::body, x0, y + 10, tr("No folders here"), t.text3);
+            y += 60;
+        }
+        for (size_t i = 0; i < folders_.size(); i++) {
+            const Id iid = id(g, (int64_t)i + 1);
+            if (value_row(iid, Rect(x0, y, w, 60), folders_[i].c_str(), "", ic::FOLDER, g, F_WRAP)) {
+                go(util::join_path(dir_, folders_[i]));
+                return;
+            }
+            if (focused() == iid) page_.focus_range(y + page_.scroll() - 40, y + 60 + page_.scroll() + 20);
+            y += 68;
+        }
+        page_.end(y + page_.scroll() + 40);
+        hint_bar({{"A", tr("Select")}, {"B", tr("Cancel")}});
+    }
+
+private:
+    void go(std::string dir) {
+        dir_ = std::move(dir);
+        loading_ = true;
+        focus_pending_ = true;
+        folders_.clear();
+        const std::string root = platform::media_root(), moving = e_.kind == K_DIR ? e_.path : std::string(), at = dir_;
+        const bool at_root = same_dir(dir_, root);
+        scope_.run<std::vector<std::string>>(
+            [at, at_root, moving, root] {
+                std::vector<std::string> out;
+                if (DIR* d = opendir(at.c_str())) {
+                    while (dirent* de = readdir(d)) {
+                        const std::string name = de->d_name;
+                        if (name.empty() || name[0] == '.') continue;
+                        const std::string path = util::join_path(at, name);
+                        struct stat st;
+                        if (link_stat(path, &st) != 0 || !S_ISDIR(st.st_mode)) continue;  // folders, and never a link
+                        if (!moving.empty() && (same_dir(path, moving) || inside(path, moving))) continue;  // not into itself
+                        if (at_root && !editable_folder(path)) continue;                                    // the app's own
+                        out.push_back(name);
+                    }
+                    closedir(d);
+                }
+                std::sort(out.begin(), out.end(), [](const std::string& a, const std::string& b) { return util::lower(a) < util::lower(b); });
+                return out;
+            },
+            [this, at](std::vector<std::string> names) {
+                if (at != dir_) return;  // another folder was opened meanwhile
+                folders_ = std::move(names);
+                loading_ = false;
+            });
+    }
+
+    void ask_new_folder() {
+        prompt_text(tr("New folder"), "", tr("Folder name"), [this](std::string typed) {
+            const std::string problem = name_problem(typed);
+            if (!problem.empty()) return toast(problem, ic::ERROR_OUTLINE, theme().warn);
+            const std::string root = platform::media_root(), parent = dir_;
+            scope_.run<FileOp>([root, parent, typed] { return make_folder(root, parent, typed); },
+                               [this](FileOp r) {
+                                   if (!r.ok) return toast(r.error, ic::ERROR_OUTLINE, theme().warn);
+                                   go(r.path);  // and into it: that is where it will be wanted
+                               });
+        });
+    }
+
+    Entry e_;
+    std::function<void(const std::string&)> done_;
+    std::string dir_;
+    std::vector<std::string> folders_;
+    bool loading_ = true, focus_pending_ = true;
+    tasks::Scope scope_;
+    Page page_;
+};
+
 // --- a folder --------------------------------------------------------------------------------------
+
+// A folder of a USB drive as the drive's name and the path in it ("MOVIES/Action"), not "usb3A1F9C2B0:/Action".
+std::string shown_path(const std::string& path) {
+    if (!storage::is_volume_path(path)) return path;
+    for (const storage::VolumeInfo& v : storage::volumes())
+        if (v.device == storage::device_of(path))
+            return (v.label.empty() ? std::string(tr("USB drive")) : v.label) + path.substr(13);
+    return path;
+}
 
 class MediaScreen : public app::Screen {
 public:
@@ -319,7 +462,7 @@ public:
         text::draw_fit(font::display, x0, y, title_right - x0, root_ ? tr("My Media") : title_, t.text);
         y += 66;
         if (!root_) {
-            text::draw_fit(font::small, x0, y, W - x0 - 60, path_, t.text3);
+            text::draw_fit(font::small, x0, y, W - x0 - 60, shown_path(path_), t.text3);
             y += 40;
         } else {
             text::draw(font::body, x0, y, tr("Your videos, music and photos on the SD card and network."), t.text2);
@@ -332,14 +475,18 @@ public:
             y += 50;
         }
 
+        if (root_) watch_usb();
         if (restore_focus_ && !loading_) apply_focus(grid_id);
         int focused = -1;
         if (!loading_ && !listing_.ok) {
             empty_state(Rect(x0, y, W - x0 - 60, 260), ic::ERROR_OUTLINE, listing_.error.c_str(), "");
             y += 280;
         } else if (!loading_ && listing_.entries.empty()) {
-            empty_state(Rect(x0, y, W - x0 - 60, 260), ic::FOLDER, tr("Nothing here yet"),
-                        tr("Use Receive files in My Media to send files over Wi-Fi."));
+            if (storage::is_volume_path(path_))
+                empty_state(Rect(x0, y, W - x0 - 60, 260), ic::FOLDER, tr("Nothing to play here"), tr("This folder has no videos or music."));
+            else
+                empty_state(Rect(x0, y, W - x0 - 60, 260), ic::FOLDER, tr("Nothing here yet"),
+                            tr("Use Receive files in My Media to send files over Wi-Fi."));
             y += 300;
         } else {
             GridSpec gs;
@@ -365,18 +512,50 @@ public:
     }
 
 private:
+    // While My Media is open, a drive that is plugged in or pulled shows up on its own: a quiet look every few seconds.
+    void watch_usb() {
+        if (!usbstorage::supported() || usb_looking_) return;
+        const double now = util::now_seconds();
+        if (now - usb_last_look_ < 4.0) return;
+        usb_last_look_ = now;
+        usb_looking_ = true;
+        usb_scope_.run<usbstorage::Report>([] { return usbstorage::scan(true); }, [this](usbstorage::Report r) {
+            usb_looking_ = false;
+            std::map<std::string, std::string> now_present;  // device -> what to call it
+            for (const storage::VolumeInfo& v : r.volumes) {
+                now_present[v.device] = v.label.empty() ? std::string(tr("USB drive")) : v.label;
+                if (!usb_present_.count(v.device) && usb_known_)
+                    ui::toast(util::fmt(tr("USB drive connected: %s"), (v.label.empty() ? std::string(tr("USB drive")) : v.label).c_str()), ic::USB);
+            }
+            if (usb_known_)
+                for (const auto& [d, name] : usb_present_)
+                    if (!now_present.count(d)) ui::toast(util::fmt(tr("USB drive removed: %s"), name.c_str()), ic::USB);
+            usb_present_ = std::move(now_present);
+            usb_known_ = true;
+            if (!r.volumes.empty()) store::set_int("usb_used", 1);
+        });
+    }
+
     float draw_roots(float x0, float y, Id g) {
         platform::Volume vols[8];
         int n = platform::volumes(vols, 8);
         auto shares = smb::saved_shares();
         ShelfSpec ss;
-        ss.count = n + 3;
+        const bool usb = usbstorage::supported();  // USB sticks and disks formatted on a PC
+        const bool drive = usbdrive::supported();  // a USB DVD drive: last, where it can be
+        ss.count = n + 3 + (usb ? 1 : 0) + (drive ? 1 : 0);
         ss.shape = CARD_WIDE;
         ss.item_w = 230;
         std::vector<platform::Volume> v(vols, vols + n);
         size_t nshares = shares.size();
-        ss.item = [v, nshares](int i) {
+        const bool usb_in = usb && usbstorage::mounted();
+        std::vector<std::string> usb_names;  // what is plugged in: "MOVIES \xC2\xB7 465.7 GB"
+        if (usb_in)
+            for (const storage::VolumeInfo& vi : storage::volumes())
+                if (vi.present) usb_names.push_back((vi.label.empty() ? std::string(tr("USB drive")) : vi.label) + " \xC2\xB7 " + util::format_bytes(vi.bytes));
+        ss.item = [v, nshares, usb, usb_in, usb_names](int i) {
             CardInfo c;
+            const int usb_at = (int)v.size() + 3;
             if (i < (int)v.size()) {
                 c.title = v[i].label;
                 c.icon = v[i].icon;
@@ -387,18 +566,34 @@ private:
                 c.subtitle = nshares == 0 ? tr("Add a PC or NAS") : util::fmt(tr("%zu saved"), nshares);
             } else if (i == (int)v.size()+1) {
                 c.title = tr("Received files"); c.icon = ic::FOLDER; c.subtitle = tr("Sent from your devices");
-            } else {
+            } else if (i == (int)v.size() + 2) {
                 c.title = tr("Media servers");
                 c.icon = ic::DNS;
                 c.subtitle = tr("Found automatically (DLNA)");
+            } else if (usb && i == usb_at) {
+                c.title = tr("USB drives");
+                c.icon = ic::USB;
+                if (!usb_in) {
+                    c.subtitle = tr("FAT32, exFAT and NTFS");
+                } else if (usb_names.size() == 1) {
+                    c.subtitle = usb_names[0];
+                } else {
+                    c.subtitle = util::fmt(tr("%d drives"), (int)usb_names.size());
+                }
+            } else {
+                c.title = tr("DVD drive");
+                c.icon = ic::ALBUM;
+                c.subtitle = tr("A USB drive with a disc");
             }
             return c;
         };
-        ss.on_click = [v](int i) {
+        ss.on_click = [v, usb](int i) {
             if (i < (int)v.size()) app::push(make_media_folder(v[i].path, v[i].label));
             else if (i == (int)v.size()) app::push(smb_browser_screen());
             else if (i == (int)v.size()+1) { auto folder=received_folder(); util::make_dirs(folder); app::push(make_media_folder(folder,tr("Received files"))); }
-            else app::push(dlna_servers_screen());
+            else if (i == (int)v.size() + 2) app::push(dlna_servers_screen());
+            else if (usb && i == (int)v.size() + 3) app::push(make_usb_storage());
+            else app::push(make_usb_drive());
         };
         return y + shelf(id(g, "roots"), x0, y, ss, &page_) + 10;
     }
@@ -450,6 +645,8 @@ private:
         if (e.kind != K_DIR) items.push_back({tr("Info"), ic::INFO, [this, path = e.path] { show_info(path); }});
         if (can_change(e)) {
             items.push_back({tr("Rename"), ic::EDIT, [this, e] { ask_rename(e); }});
+            if (e.kind != K_DIR || inside(util::parent_dir(e.path), platform::media_root()))  // the top folders stay where they are
+                items.push_back({tr("Move to…"), IC_MOVE, [this, e, i] { ask_move(e, i); }, tr("Pick another folder")});
             items.push_back({tr("Delete"), ic::DELETE, [this, e, i] { confirm_delete(e, i); }});
         }
         CardInfo c = card_for(e);
@@ -503,23 +700,71 @@ private:
                     });
     }
 
-    void confirm_delete(const Entry& e, size_t index) {
-        if (e.kind == K_DIR) return remove_entry(e, index);  // only when empty: nothing is lost
-        show_menu(util::fmt(tr("Delete \"%s\"?"), e.name.c_str()),
-                  e.subs.empty() ? tr("It can't be brought back.") : tr("Its subtitle files are deleted too."),
-                  {{tr("Cancel"), ic::CLOSE, [] {}}, {tr("Delete"), ic::DELETE, [this, e, index] { remove_entry(e, index); }}});
+    // Moving: pick the folder, then one rename on the card.
+    void ask_move(const Entry& e, size_t index) {
+        app::push(std::make_unique<MovePicker>(e, dir_, [this, e, index](const std::string& dest) { move_to(e, index, dest); }));
     }
 
-    void remove_entry(const Entry& e, size_t index) {
-        std::string root = platform::media_root();
+    void move_to(const Entry& e, size_t index, const std::string& dest) {
+        const std::string root = platform::media_root();
         ops_.run<FileOp>(
-            [root, e] {
-                FileOp r = e.kind == K_DIR ? delete_folder(root, e.path) : delete_file(root, e);
+            [root, e, dest] {
+                FileOp r = move_entry(root, e, dest);
                 if (r.ok && e.kind == K_VIDEO) player::forget_thumbnail(e.path);
                 return r;
             },
-            [this, e, index](FileOp r) {
+            [this, e, index, dest](FileOp r) {
                 if (!r.ok) return toast(r.error, ic::ERROR_OUTLINE, theme().warn);
+                move_resume_points(e.path, r.path, e.kind == K_DIR);  // a resume point follows the file
+                infos_.erase(e.path);
+                const std::string root = platform::media_root();
+                const std::string where = same_dir(dest, root) ? std::string(tr("the CoffeeFlix folder")) : util::file_name(dest);
+                toast(util::fmt(tr("Moved %s to %s"), e.name.c_str(), where.c_str()), IC_MOVE);
+                focus_index_ = (int)index;  // the next one takes its place in the grid
+                reload();
+            });
+    }
+
+    void confirm_delete(const Entry& e, size_t index) {
+        if (e.kind == K_DIR) {
+            // An empty folder goes at once. One with things in it asks first, with what is in it: nothing is deleted by accident.
+            const std::string root = platform::media_root();
+            ops_.run<FolderContents>([root, e] { return folder_contents(root, e.path); },
+                                     [this, e, index](FolderContents c) {
+                                         if (!c.ok || (c.files == 0 && c.folders == 0)) return remove_entry(e, index, false);  // says why it can't, if so
+                                         std::string what = util::fmt(c.files == 1 ? tr("%d file") : tr("%d files"), c.files);
+                                         if (c.folders > 0) what += " " + util::fmt(c.folders == 1 ? tr("in %d folder") : tr("in %d folders"), c.folders);
+                                         what += " · " + util::format_bytes(c.bytes);
+                                         show_menu(util::fmt(tr("Delete \"%s\" and everything in it?"), e.name.c_str()),
+                                                   what,
+                                                   {{tr("Cancel"), ic::CLOSE, [] {}},
+                                                    {tr("Delete everything"), ic::DELETE, [this, e, index] { remove_entry(e, index, true); }, tr("It can't be brought back.")}});
+                                     });
+            return;
+        }
+        show_menu(util::fmt(tr("Delete \"%s\"?"), e.name.c_str()),
+                  e.subs.empty() ? tr("It can't be brought back.") : tr("Its subtitle files are deleted too."),
+                  {{tr("Cancel"), ic::CLOSE, [] {}}, {tr("Delete"), ic::DELETE, [this, e, index] { remove_entry(e, index, false); }}});
+    }
+
+    void remove_entry(const Entry& e, size_t index, bool tree) {
+        std::string root = platform::media_root();
+        ops_.run<FileOp>(
+            [root, e, tree] {
+                FileOp r = e.kind == K_DIR ? (tree ? delete_folder_tree(root, e.path) : delete_folder(root, e.path)) : delete_file(root, e);
+                if (r.ok && e.kind == K_VIDEO) player::forget_thumbnail(e.path);
+                for (const std::string& f : r.removed_files) player::forget_thumbnail(f);
+                return r;
+            },
+            [this, e, index](FileOp r) {
+                for (const std::string& f : r.removed_files) {  // what was inside: no resume points to nowhere
+                    store::resume_remove("local", f);
+                    infos_.erase(f);
+                }
+                if (!r.ok) {
+                    if (!r.removed_files.empty()) reload();  // part of it may be gone
+                    return toast(r.error, ic::ERROR_OUTLINE, theme().warn);
+                }
                 store::resume_remove("local", e.path);
                 infos_.erase(e.path);
                 toast(util::fmt(tr("Deleted %s"), e.name.c_str()), ic::DELETE);
@@ -628,7 +873,8 @@ private:
         const int n = platform::volumes(vols, 8);
         for (int i = 0; i < n; i++)
             if (vols[i].path != platform::media_root()) o.roots.push_back(vols[i].path);
-        o.skip_top = {"wiiu", "System Volume Information", "$RECYCLE.BIN"};  // the console's own files are not media
+        for (const storage::VolumeInfo& usb : usbstorage::last().volumes) o.roots.push_back(usb.root);  // USB drives that are plugged in
+        o.skip_top = default_skip_top();  // the console's own files and the app's caches are not media
         o.scope = scope;
         o.seed = (uint64_t)(util::now_seconds() * 1e6) ^ (uint64_t)util::unix_time() * 0x9E3779B97F4A7C15ull;
         o.avoid = recent_surprises();
@@ -648,11 +894,15 @@ private:
         std::vector<MenuItem> items;
         items.push_back({tr("Open"), kind_icon(p.kind), [path] { open_surprise(path); }, ""});
         items.push_back({tr("Another one"), ic::SHUFFLE, [this, scope] { surprise_start(scope); }, ""});
-        show_menu(strip_ext(util::file_name(path)), util::file_name(util::parent_dir(path)), std::move(items));
+        show_menu(display_name(util::file_name(path)), util::file_name(util::parent_dir(path)), std::move(items));
     }
 
     bool searching_ = false;
     tasks::Scope surprise_scope_;
+    tasks::Scope usb_scope_;
+    bool usb_looking_ = false, usb_known_ = false;
+    double usb_last_look_ = 0;
+    std::map<std::string, std::string> usb_present_;
     bool root_ = false, received_ = false, editable_ = false;
     bool loading_ = true;
     SortMode sort_ = SORT_NAME;

@@ -11,6 +11,8 @@
 #include "core/i18n.hpp"
 #include "core/sleep_timer.hpp"
 #include "core/store.hpp"
+#include "services/radio.hpp"
+#include "services/twitch_chat.hpp"
 #include "core/tasks.hpp"
 #include "core/util.hpp"
 #include "gfx/anim.hpp"
@@ -18,6 +20,7 @@
 #include "platform/platform.hpp"
 #include "player/player.hpp"
 #include "screens/screens.hpp"
+#include "screens/twitch_chat_panel.hpp"
 #include "screens/youtube_common.hpp"
 #include "services/ryd.hpp"
 #include "services/yt_account.hpp"
@@ -63,9 +66,36 @@ void draw_time_row(float x, float y, float w, double pos, double dur, bool live)
     if (dur > 0) text::draw(font::small_bold, x + w, y, "-" + util::format_duration(std::max(0.0, dur - pos)), t.text2, text::RIGHT);
 }
 
-// Picker for the audio track, subtitles, stream quality or playback speed, shown as a side panel.
+// The name of the chapter playing at `pos` ("" when there are none, or this one has no name).
+std::string chapter_name_at(double pos) {
+    const auto starts = player::chapters();
+    if (starts.size() < 2) return "";
+    const auto names = player::chapter_titles();
+    int cur = 0;
+    for (size_t i = 0; i < starts.size(); i++)
+        if (starts[i] <= pos + 0.25) cur = (int)i;
+    return cur < (int)names.size() ? names[cur] : std::string();
+}
+
+// Chapters on a seek bar, like YouTube's: a small gap where each starts, and (title_y >= 0) the playing one's name over the
+// bar's left end.
+void draw_chapter_marks(const Rect& bar, double dur, double pos, float title_y) {
+    if (dur <= 0) return;
+    const auto starts = player::chapters();
+    if (starts.size() < 2) return;
+    for (size_t i = 1; i < starts.size(); i++) {
+        const float x = std::round(bar.x + bar.w * (float)(starts[i] / dur));
+        if (x > bar.x + 3 && x < bar.r() - 3) gfx::fill_rect(Rect(x - 1.5f, bar.y - 1, 3, bar.h + 2), gfx::Color(8, 6, 12, 210));
+    }
+    if (title_y >= 0) {
+        const std::string name = chapter_name_at(pos);
+        if (!name.empty()) text::draw_fit(font::small_bold, bar.x, title_y, bar.w * 0.7f, name, theme().text2);
+    }
+}
+
+// Picker for the audio track, subtitles, stream quality, playback speed or a chapter, shown as a side panel.
 struct TrackMenu {
-    enum Kind { AUDIO, SUBTITLES, QUALITY, SPEED };
+    enum Kind { AUDIO, SUBTITLES, QUALITY, SPEED, CHAPTERS };
     bool open = false;
     Kind kind = AUDIO;
     std::vector<player::Track> tracks;
@@ -73,6 +103,7 @@ struct TrackMenu {
     double opened_at = 0;
     int focus_index = 0;  // keeps the focused row in view (YouTube can offer 18 languages)
     float scroll = 0;
+    std::vector<double> times;  // CHAPTERS: where each starts
 
     void show(Kind k) {
         kind = k;
@@ -90,6 +121,16 @@ struct TrackMenu {
             for (auto it = src.qualities.rbegin(); it != src.qualities.rend(); ++it)
                 tracks.push_back(player::Track{*it, player::quality_label(*it, src.hfr)});
             current = src.quality;
+        } else if (k == CHAPTERS) {  // the index of each, and where it starts
+            times = player::chapters();
+            const auto names = player::chapter_titles();
+            const double pos = player::position();
+            current = 0;
+            for (size_t i = 0; i < times.size(); i++) {
+                const std::string name = i < names.size() && !names[i].empty() ? names[i] : util::fmt(tr("Chapter %d"), (int)i + 1);
+                tracks.push_back(player::Track{(int)i, name + "  \xC2\xB7  " + util::format_duration(times[i])});
+                if (times[i] <= pos + 0.5) current = (int)i;
+            }
         } else if (k == SPEED) {  // in hundredths
             for (int v : {50, 75, 100, 125, 150, 175, 200})
                 tracks.push_back(player::Track{v, v == 100 ? tr("Normal") : util::fmt("%g\xC3\x97", v / 100.0)});
@@ -120,6 +161,7 @@ struct TrackMenu {
         gfx::fill_rect_hgrad(Rect(x - 80, 0, 80, H), Color(8, 6, 12, 0), Color(8, 6, 12, 230));
         gfx::fill_rect(Rect(x, 0, pw, H), Color(12, 10, 16, 238));
         const char* title = kind == SUBTITLES ? tr("Subtitles")
+                            : kind == CHAPTERS ? tr("Chapters")
                             : kind == QUALITY ? tr("Quality")
                             : kind == SPEED   ? tr("Playback speed")
                                               : tr("Audio");
@@ -153,6 +195,8 @@ struct TrackMenu {
                     player::set_audio_track(tracks[i].index);
                 } else if (kind == SPEED) {
                     player::set_speed(tracks[i].index / 100.0f);
+                } else if (kind == CHAPTERS) {
+                    if (tracks[i].index < (int)times.size()) player::seek(times[tracks[i].index]);
                 } else {
                     // Kept as the default for this service too (the same setting as in Settings).
                     const player::Source& src = player::source();
@@ -188,8 +232,13 @@ public:
     bool draws_background() const override { return true; }
     // The GamePad remote: the video is the TV's alone, and the controls are the GamePad's.
     bool tv_scene() const override { return true; }
+    // The awake split path starts with draw_pad_backdrop(), including error,
+    // buffering and covered-control states. The app retains the sleeping clear.
+    bool redraws_pad_background() const override {
+        return player::state() != player::IDLE && !pad_views::pad_sleeping();
+    }
 
-    ~VideoPlayerScreen() override { player::close(); }
+    ~VideoPlayerScreen() override { twitch_chat_.clear(); player::close(); }
 
     void on_enter() override { show_overlay(); }
 
@@ -202,7 +251,7 @@ public:
             return true;
         }
         if (comments_open_) {
-            if (!comments_.back()) close_comments();
+            if (player::source().service == "twitch" || !comments_.back()) close_comments();
             return true;
         }
         return false;  // app pops us; destructor closes the player
@@ -212,11 +261,27 @@ public:
         Input& in = input();
         const Theme& t = theme();
         player::State st = player::state();
+        // A channel page may start another player above this one. Once that
+        // player has closed, Back must not strand its older owner at 0:00.
+        // Source-picking wrappers and an initially idle player keep their UI.
+        if (st == player::IDLE && had_playback_ && !choose_source_) { app::pop(); return; }
+        had_playback_ = had_playback_ || player::started();
+        const bool playback_result = st == player::FAILED || st == player::ENDED;
         // The GamePad remote: the TV gets the video and the subtitles, nothing else, and the controls are
         // drawn for the GamePad, over a backdrop, always up. Its buttons work as with the controls
         // hidden: A pauses, left and right skip, up and down change the channel.
+        const bool was_split = split_;
         split_ = pad_views::pad_scene();
+        sync_twitch_chat(player::source(), was_split);
         if (split_) comments_open_ = false;  // the comments need the video's place on the screen
+        {   // The suggestions are asked for a few seconds into a YouTube video (not while it is starting: the video's own downloads
+            // come first), so "Up next" is there at once when it is opened.
+            const player::Source& cur = player::source();
+            if (cur.service == "youtube" && !store::kids_profile() && st == player::PLAYING && player::position() > 8 && related_warmed_ != cur.id) {
+                related_warmed_ = cur.id;
+                yt::RelatedPanel::warm(cur.id);
+            }
+        }
 
         // With the comments open, the video "zooms out" to the top left, like YouTube's watch page.
         float ce = tween(id("vp_comments"), comments_open_ ? 1.0f : 0.0f, 9.0f);
@@ -245,7 +310,14 @@ public:
                 gfx::image_cover(img->tex, img->w, img->h, ce > 0 ? area : Rect(0, 0, W, H), 14 * ce, Color(255, 255, 255, 120));
         }
 
-        // Subtitles
+        // Subtitles: pictures (DVD), placed where they are in the video's picture
+        player::SubtitleImage si;
+        if (player::subtitle_image(si) && si.frame_w > 0 && si.frame_h > 0) {
+            const float sx = vr_.w / si.frame_w, sy = vr_.h / si.frame_h;
+            gfx::image(si.tex, Rect(vr_.x + si.rect.x * sx, vr_.y + si.rect.y * sy, si.rect.w * sx, si.rect.h * sy), gfx::WHITE, 0,
+                       Rect(0, 0, si.u, si.v));
+        }
+        // ...and text
         std::string sub = player::subtitle_text();
         if (!sub.empty()) {
             text::Font sf = ce > 0.5f ? font::body_bold : font::title;
@@ -270,19 +342,27 @@ public:
             } else {
                 pad_views::PadPass pad(true);
                 draw_pad_backdrop();
-                pad_covered_ = menu_.open || panel_open_ || menu_active() || prompt_active();
+                pad_covered_ = playback_result || menu_.open || panel_open_ || menu_active() || prompt_active();
                 draw_pad_remote(st);
                 menu_open = menu_.frame() || channel_panel();
                 // The comments and the list of what's next take the D-pad themselves.
-                if (!menu_open && pad_tab_ == TAB_NOW) handle_input(in, st);
+                if (!playback_result && !menu_open && pad_tab_ == TAB_NOW) handle_input(in, st);
                 if (updater::developer() && pad_stats_) draw_stats(st, ce);
+                draw_result(st);
             }
         } else {
             menu_open = menu_.frame() || channel_panel();
-            if (!menu_open) handle_input(in, st);
+            if (!playback_result && !menu_open) handle_input(in, st);
             if (ce > 0) {
                 draw_watch_info(st, ce);
-                comments_.frame(Rect(W - PANEL_W * ce, 0, PANEL_W, H), ce);
+                if (player::source().service == "twitch")
+                    twitch_chat_.frame(Rect(W - PANEL_W * ce, 0, PANEL_W, H), ce, [this] { close_comments(); },
+                                       comments_open_ && !playback_result && !menu_open && !menu_active() && !prompt_active());
+                else if (panel_kind_ == PANEL_UPNEXT)
+                    related_panel_.frame(Rect(W - PANEL_W * ce, 0, PANEL_W, H), ce, [this](const youtube::Video& v) { play_other(v); },
+                                         store::kids_profile() ? nullptr : tr("Comments"), [this] { switch_panel(); });
+                else
+                    comments_.frame(Rect(W - PANEL_W * ce, 0, PANEL_W, H), ce, tr("Up next"), [this] { switch_panel(); });
             }
 
             // The controls hide after a few seconds without input, wherever the focus is. They stay
@@ -296,7 +376,10 @@ public:
             overlay_a_ = tween(id("vp_overlay"), target, 9.0f);
             draw_overlay(st);
             draw_banner();
-            if (!menu_open) touch_video(in);
+            if (!playback_result && !menu_open) touch_video(in);
+            // Chat intentionally hides the playback HUD. Failures and the finished card must
+            // stay usable independently of that HUD, without covering the chat column.
+            draw_result(st, comments_open_ ? area : Rect(0, 0, W, H));
         }
 
         // Seek ripple (YouTube-style) when seeking with the overlay hidden.
@@ -346,6 +429,7 @@ public:
 
 private:
     static constexpr double HUD_SECONDS = 3.5;
+    bool had_playback_ = false;
     bool split_ = false;  // the GamePad remote is on: the controls aren't on the TV's picture
     double waiting_since_ = -1;  // when it began buffering (-1: it isn't)
 
@@ -427,7 +511,7 @@ private:
 
     // --- tabs: what's playing, the comments, what comes next -------------------------------------
 
-    enum PadTab { TAB_NOW, TAB_COMMENTS, TAB_UPNEXT };
+    enum PadTab { TAB_NOW, TAB_COMMENTS, TAB_UPNEXT, TAB_CHAT };
     PadTab pad_tab_ = TAB_NOW;
     std::string pad_video_;           // the video the tab state is about
     std::string comments_shown_;      // the video whose comments the tab was opened on
@@ -464,12 +548,13 @@ private:
         if (pad_chip(x, 22, label, 0, pad_tab_ == tab, &w) && pad_tab_ != tab) {
             pad_tab_ = tab;
             if (tab == TAB_COMMENTS) comments_shown_.clear();  // loads the comments, and focuses the list
+            if (tab == TAB_CHAT) twitch_chat_.focus();
         }
         x += w + 10;
     }
 
     // Along the top: back, the tabs, the GamePad's battery and where the picture is.
-    void draw_pad_top(bool comments, bool upnext) {
+    void draw_pad_top(bool comments, bool upnext, bool chat = false) {
         const Theme& t = theme();
         gfx::fill_rect_vgrad(Rect(0, 0, W, 104), Color(8, 6, 12, 235), Color(8, 6, 12, 0));
         if (pad_circle(58, 48, 28, ic::ARROW_BACK)) {
@@ -477,22 +562,32 @@ private:
             else app::pop();
         }
         float x = 112;
-        if (comments || upnext) {
+        if (comments || upnext || chat) {
             pad_tab_chip(x, tr("Now playing"), TAB_NOW);
             if (comments) pad_tab_chip(x, tr("Comments"), TAB_COMMENTS);
             if (upnext) pad_tab_chip(x, tr("Up next"), TAB_UPNEXT);
+            if (chat) pad_tab_chip(x, tr("Chat"), TAB_CHAT);
         }
         view_button(id("pad_view_button"), Rect(x + 12, 22, view_button_width(), 52),
                     id("pad_remote"), !pad_covered_, pad_nav_);
+        float top_used = x + 12 + view_button_width();
+        const auto channel_source = player::source();
+        const auto channel_login = channel_source.service == "twitch_vod" ? channel_source.extra : chat ? channel_source.id : "";
+        if (!channel_login.empty() && !store::kids_profile()) {
+            float channel_w = 0;
+            if (pad_chip(top_used + 12, 22, tr("Channel"), ic::PERSON, false, &channel_w))
+                twitch_channel_menu(channel_login);
+            top_used += channel_w + 24;
+        }
         // The GamePad's battery: how full (the console gives 7 steps) or that it is charging.
         float rx = W - 64;
         // Keep the gauge, but omit its words when translated tabs need more room.
-        const bool battery_words = x + 12 + view_button_width() <= W - 300;
+        const bool battery_words = top_used <= W - 300;
         const float used = pad_views::draw_battery(rx, 48, 0.9f, battery_words);
         if (used > 0) rx -= used + 26;
         text::icon(ic::TV, 24, rx - 14, 48, pad_stats_ ? t.text : t.accent);
         if (updater::developer() && pad_tap(Rect(rx - 46, 18, 64, 60))) pad_stats_ = !pad_stats_;  // developers: the stats
-        if (!comments && !upnext)  // room for words when there are no tabs
+        if (!comments && !upnext && !chat)  // room for words when there are no tabs
             text::draw(font::small_bold, rx - 34, 48 - text::line_height(font::small_bold) * 0.5f, tr("Playing on the TV"), t.text2, text::RIGHT);
     }
 
@@ -687,9 +782,13 @@ private:
         const float grow = tween(id("vp_scrub"), scrubbing_ ? 1.0f : 0.0f, 18.0f);
         const float prog = dur > 0 ? (float)(pos / dur) : 0, buf = dur > 0 ? (float)(player::buffered_until() / dur) : 0;
         const float bh = 10 + 6 * grow;
-        if (!live) progress_bar(Rect(64, by - bh * 0.5f, W - 128, bh), prog, buf, true, 1.2f + grow * 0.5f);
+        if (!live) {
+            progress_bar(Rect(64, by - bh * 0.5f, W - 128, bh), prog, buf, true, 1.2f + grow * 0.5f);
+            draw_chapter_marks(Rect(64, by - bh * 0.5f, W - 128, bh), dur, pos, grow < 0.05f ? by - 44 : -1);
+        }
         if (grow > 0.05f && dur > 0) {  // the time under the finger
-            const std::string ts = util::format_duration(pos);
+            std::string ts = util::format_duration(pos);
+            if (const std::string chapter = chapter_name_at(pos); !chapter.empty()) ts += "  \xC2\xB7  " + chapter;
             const float w = text::measure(font::body_bold, ts) + 28;
             const Rect b(std::clamp(64 + (W - 128) * prog - w * 0.5f, 20.0f, W - 20 - w), by - 60, w, 38);
             gfx::push_alpha(grow);
@@ -732,6 +831,10 @@ private:
         }
         if (player::started() && !player::subtitle_tracks().empty()) {
             if (pad_chip(x, row, tr("Subtitles"), ic::SUBTITLES, player::subtitle_track() >= 0, &w)) menu_.show(TrackMenu::SUBTITLES);
+            x += w + 14;
+        }
+        if (player::started() && player::chapters().size() > 1) {
+            if (pad_chip(x, row, tr("Chapters"), ic::LIST, false, &w)) menu_.show(TrackMenu::CHAPTERS);
             x += w + 14;
         }
         if (!src.qualities.empty()) {
@@ -791,13 +894,15 @@ private:
         const bool live = player::live();
         const bool yt_video = src.service == "youtube" && !src.id.empty();
         const bool kids = store::kids_profile();  // no comments or suggestions for a kids profile
+        const bool chat = src.service == "twitch" && !src.id.empty() && !kids;
         const bool comments = yt_video && !live && !kids, upnext = yt_video && !kids;
         if (src.id != pad_video_) {  // another video: back to what's playing
             pad_video_ = src.id;
-            pad_tab_ = TAB_NOW;
+            pad_tab_ = chat ? TAB_CHAT : TAB_NOW;
             up_search("");
         }
-        if ((pad_tab_ == TAB_COMMENTS && !comments) || (pad_tab_ == TAB_UPNEXT && !upnext)) pad_tab_ = TAB_NOW;
+        if ((pad_tab_ == TAB_COMMENTS && !comments) || (pad_tab_ == TAB_UPNEXT && !upnext) ||
+            (pad_tab_ == TAB_CHAT && !chat)) pad_tab_ = TAB_NOW;
         if (skip_pending_ != 0 && ui::time() - skip_tapped_ > 0.6) {
             seek_by(skip_pending_);
             skip_pending_ = 0;
@@ -808,14 +913,13 @@ private:
         case TAB_NOW: draw_pad_now(st, src); break;
         case TAB_COMMENTS: draw_pad_comments(src); break;
         case TAB_UPNEXT: draw_pad_upnext(src); break;
+        case TAB_CHAT:
+            twitch_chat_.frame(Rect(96, 108, W - 192, H - 108 - 86), 1, [this] { pad_tab_ = TAB_NOW; }, !pad_covered_);
+            break;
         }
-        draw_pad_top(comments, upnext);
+        draw_pad_top(comments, upnext, chat);
         if (pad_tab_ != TAB_NOW) draw_pad_mini(st);
 
-        if (pad_tab_ == TAB_NOW) {
-            if (st == player::FAILED) draw_message(ic::ERROR_OUTLINE, tr("Playback failed"), player::error().c_str(), true);
-            else if (st == player::ENDED) draw_message(ic::REFRESH, tr("Finished"), "", false);
-        }
     }
 
     // Developers: what the network and the decoder are doing, under the codec badge with the
@@ -915,6 +1019,7 @@ private:
         if (in.pressed || in.pointer_moved || stick) show_overlay();
         if (st == player::FAILED || st == player::ENDED) return;
         bool overlay_visible = overlay_a_ > 0.6f && !split_;  // on the GamePad remote, as with them hidden
+        if (comments_open_ && player::source().service == "twitch") return;  // X/Y belong to live chat, not track shortcuts
 
         // Quick controls that work regardless of focus. On a TV channel, L goes back to the last one.
         const bool channels = lineup() && on_air();
@@ -944,6 +1049,8 @@ private:
                 // Up and down change the channel, like a TV remote's.
                 zap(in.rep(BTN_UP) ? 1 : -1);
                 hud_ = false;
+            } else if (in.pressed_(BTN_DOWN) && player::source().service == "youtube" && !store::kids_profile() && !overlay_visible) {
+                open_related();  // Down with nothing on top of the picture: what to watch next, like the watch page
             } else if (in.pressed_(BTN_UP) || in.pressed_(BTN_DOWN)) {
                 show_overlay();
             }
@@ -1140,11 +1247,15 @@ private:
         float prog = dur > 0 ? (float)(pos / dur) : 0;
         float buf = dur > 0 ? (float)(player::buffered_until() / dur) : 0;
         float bh = 6 + 4 * grow;
-        if (!live) progress_bar(Rect(64, by - bh * 0.5f, W - 128, bh), prog, buf, true, 1 + grow * 0.5f);
+        if (!live) {
+            progress_bar(Rect(64, by - bh * 0.5f, W - 128, bh), prog, buf, true, 1 + grow * 0.5f);
+            draw_chapter_marks(Rect(64, by - bh * 0.5f, W - 128, bh), dur, pos, grow < 0.05f ? by - 36 : -1);
+        }
         if (grow > 0.05f && dur > 0) {
             // Time bubble above the knob
             float kx = 64 + (W - 128) * prog;
             std::string ts = util::format_duration(pos);
+            if (const std::string chapter = chapter_name_at(pos); !chapter.empty()) ts += "  \xC2\xB7  " + chapter;
             float tw = text::measure(font::small_bold, ts) + 20;
             Rect b(std::clamp(kx - tw * 0.5f, 20.0f, W - 20 - tw), by - 52, tw, 30);
             gfx::push_alpha(grow);
@@ -1172,6 +1283,10 @@ private:
         }
         if (!src.qualities.empty()) {
             if (icon_button(id(g, "quality"), rx, cy, 26, ic::HD, g)) menu_.show(TrackMenu::QUALITY);
+            rx -= 70;
+        }
+        if (player::started() && player::chapters().size() > 1 && !lineup()) {
+            if (icon_button(id(g, "chapters"), rx, cy, 26, ic::LIST, g)) menu_.show(TrackMenu::CHAPTERS);
             rx -= 70;
         }
         if (!live) {  // lit up while not at normal speed
@@ -1222,6 +1337,10 @@ private:
                 if (icon_button(id(g, "comments"), lx, cy, 26, ic::COMMENT, g)) open_comments();
                 lx += 70;
             }
+            if (!kids) {  // what YouTube suggests next to this video, beside it like the watch page (also: Down with the controls hidden)
+                if (icon_button(id(g, "upnext"), lx, cy, 26, ic::PLAYLIST_PLAY, g)) open_related();
+                lx += 70;
+            }
             if (!live && !kids && !player::has_next()) {
                 const bool autoplay = store::get_bool("yt_autoplay", true);
                 if (icon_button(id(g, "autoplay"), lx, cy, 26, ic::PLAY_CIRCLE, g, 0, autoplay)) {
@@ -1232,9 +1351,20 @@ private:
                 lx += 70;
             }
         }
+        if (src.service == "twitch" && !store::kids_profile()) {
+            if (icon_button(id(g, "comments"), 90, cy, 26, ic::FORUM, g, 0, comments_open_)) {
+                comments_open_ = !comments_open_;
+                if (comments_open_) twitch_chat_.focus();
+                if (!comments_open_) show_overlay();
+                audio::play(audio::SFX_OPEN, 0.6f);
+            }
+            if (button(id(g, "twitch_channel"), Rect(136, cy - 24, measure_button(tr("Channel"), ic::PERSON), 48),
+                       tr("Channel"), ic::PERSON, BTN_NORMAL, g)) twitch_channel_menu(src.id);
+        }
+        if (src.service == "twitch_vod" && !src.extra.empty() && !store::kids_profile() &&
+            button(id(g, "twitch_vod_channel"), Rect(64, cy - 24, measure_button(tr("Channel"), ic::PERSON), 48),
+                   tr("Channel"), ic::PERSON, BTN_NORMAL, g)) twitch_channel_menu(src.extra);
 
-        if (st == player::FAILED) draw_message(ic::ERROR_OUTLINE, tr("Playback failed"), player::error().c_str(), true);
-        else if (st == player::ENDED) draw_message(ic::REFRESH, tr("Finished"), "", false);
         gfx::pop_alpha();
     }
 
@@ -1277,8 +1407,24 @@ private:
 
     void open_comments() {
         comments_open_ = true;
+        panel_kind_ = PANEL_COMMENTS;
         comments_video_ = player::source().id;
         comments_.show(comments_video_);
+        audio::play(audio::SFX_OPEN, 0.6f);
+    }
+
+    void open_related() {
+        comments_open_ = true;  // the video shrinks and the panel opens, as for the comments
+        panel_kind_ = PANEL_UPNEXT;
+        comments_video_ = player::source().id;
+        related_panel_.show(comments_video_);
+        audio::play(audio::SFX_OPEN, 0.6f);
+    }
+
+    void switch_panel() {
+        panel_kind_ = panel_kind_ == PANEL_UPNEXT ? PANEL_COMMENTS : PANEL_UPNEXT;
+        if (panel_kind_ == PANEL_UPNEXT) related_panel_.show(comments_video_);
+        else comments_.show(comments_video_);
         audio::play(audio::SFX_OPEN, 0.6f);
     }
 
@@ -1293,9 +1439,10 @@ private:
     void draw_watch_info(player::State st, float ce) {
         const Theme& t = theme();
         const player::Source src = player::source();
-        if (comments_open_ && src.id != comments_video_) {
+        if (comments_open_ && src.service == "youtube" && src.id != comments_video_) {
             comments_video_ = src.id;  // the next video started
-            comments_.show(src.id);
+            if (panel_kind_ == PANEL_UPNEXT) related_panel_.show(src.id);
+            else comments_.show(src.id);
         }
         gfx::push_alpha(ce);
         float x = 36, w = SMALL_W;
@@ -1315,6 +1462,9 @@ private:
         float nw = std::min(text::measure(font::body_bold, src.subtitle), 250.0f);
         text::draw_fit(font::body_bold, x, cy - text::line_height(font::body_bold) * 0.5f, nw, src.subtitle, t.text2);
         if (src.service == "youtube" && !src.channel_id.empty()) subscribe_button(id(g, "subscribe"), src, x + nw + 18, cy, g);
+        if (src.service == "twitch" && !store::kids_profile() &&
+            button(id(g, "twitch_channel"), Rect(x + nw + 18, cy - 22, measure_button(tr("Channel"), ic::PERSON), 44),
+                   tr("Channel"), ic::PERSON, BTN_NORMAL, g)) twitch_channel_menu(src.id);
         bool live = player::live();
         float rx = x + w - 24;
         if (icon_button(id(g, "full"), rx, cy, 23, ic::FULLSCREEN, g)) close_comments();
@@ -1336,14 +1486,24 @@ private:
         if (!live) {
             float prog = dur > 0 ? (float)(pos / dur) : 0, buf = dur > 0 ? (float)(player::buffered_until() / dur) : 0;
             progress_bar(Rect(x, y - bh * 0.5f, w, bh), prog, buf, true, 0.8f + grow * 0.6f);
+            draw_chapter_marks(Rect(x, y - bh * 0.5f, w, bh), dur, pos, -1);
         }
         draw_time_row(x, y + 12, w, pos, dur, live);
+        if (!live) {  // the chapter's name between the two times
+            const std::string chapter = chapter_name_at(pos);
+            if (!chapter.empty()) text::draw_fit(font::small, x + 90, y + 14, w - 180, chapter, theme().text3, text::CENTER);
+        }
         gfx::pop_alpha();
     }
 
-    void draw_message(int icon, const char* title, const char* detail, bool error) {
+    void draw_result(player::State st, const Rect& area = Rect(0, 0, W, H)) {
+        if (st == player::FAILED) draw_message(ic::ERROR_OUTLINE, tr("Playback failed"), player::error().c_str(), true, area);
+        else if (st == player::ENDED) draw_message(ic::REFRESH, tr("Finished"), "", false, area);
+    }
+
+    void draw_message(int icon, const char* title, const char* detail, bool error, const Rect& area) {
         const Theme& t = theme();
-        Rect card(W * 0.5f - 260, H * 0.5f - 130, 520, 230);
+        Rect card(area.cx() - 260, area.cy() - 130, 520, 230);
         gfx::shadow(card, 30, Color(0, 0, 0, 160));
         gfx::fill_rrect(card, 24, Color(24, 20, 30, 240));
         text::icon(icon, 44, card.cx(), card.y + 50, error ? t.bad : t.accent);
@@ -1351,11 +1511,13 @@ private:
         if (detail && *detail) text::draw_wrapped(font::small, Rect(card.x + 30, card.y + 118, card.w - 60, 40), detail, t.text2, 2, text::CENTER);
         Id g = id("vp_msg");
         push_layer();
-        const char* again = error ? tr("Retry") : tr("Replay");
+        // A live source has no seekable beginning; ask it for a fresh stream instead.
+        const bool reload = error || player::live();
+        const char* again = reload ? tr("Retry") : tr("Replay");
         float aw = std::max(170.0f, measure_button(again, ic::REFRESH)), bw = std::max(170.0f, measure_button(tr("Back"), ic::ARROW_BACK));
         float bx = card.cx() - (aw + 20 + bw) * 0.5f;
         if (button(id(g, "retry"), Rect(bx, card.b() - 64, aw, 46), again, ic::REFRESH, BTN_PRIMARY, g, F_DEFAULT)) {
-            if (error) player::retry();
+            if (reload) player::retry();
             else player::seek(0), player::set_paused(false);
         }
         if (button(id(g, "back"), Rect(bx + aw + 20, card.b() - 64, bw, 46), tr("Back"), ic::ARROW_BACK, BTN_NORMAL, g))
@@ -1370,6 +1532,32 @@ private:
     int pending_ = -1;        // the channel about to be tuned (-1: none)
     bool panel_open_ = false;
     yt::CommentsPanel comments_;
+    yt::RelatedPanel related_panel_;
+    enum PanelKind { PANEL_COMMENTS, PANEL_UPNEXT } panel_kind_ = PANEL_COMMENTS;
+    std::string related_warmed_;  // the video whose suggestions were asked for in the background
+    TwitchChatPanel twitch_chat_;
+    std::string twitch_channel_;
+
+    void sync_twitch_chat(const player::Source& src, bool was_split) {
+        const std::string channel = src.service == "twitch" && !store::kids_profile() ? src.id : "";
+        if (channel != twitch_channel_) {
+            const bool had_chat = !twitch_channel_.empty();
+            twitch_channel_ = channel;
+            if (!channel.empty()) {
+                twitch_chat_.show(channel);
+                if (split_) pad_tab_ = TAB_CHAT;
+                else comments_open_ = true;
+            } else if (had_chat) {
+                twitch_chat_.clear();
+                comments_open_ = false;
+                if (pad_tab_ == TAB_CHAT) pad_tab_ = TAB_NOW;
+            }
+        }
+        if (!channel.empty() && split_ != was_split) {
+            if (split_) pad_tab_ = TAB_CHAT;
+            else comments_open_ = true;
+        }
+    }
     youtube::Details facts_;   // asked for when a video starts
     std::string facts_id_, facts_dislikes_;
     int64_t like_ryd_ = -1, dislike_ryd_ = -1;  // Return YouTube Dislike's counts, -1 until known
@@ -1406,12 +1594,17 @@ public:
     bool fullscreen() const override { return true; }
     bool tv_scene() const override { return true; }
     bool draws_background() const override { return true; }
-    bool on_back() override { return menu_.open; }
+    bool on_back() override {
+        if (player::state() == player::FAILED) { player::close(); return false; }
+        return menu_.open;
+    }
 
     void frame() override {
         const Theme& t = theme();
         const player::Source& src = player::source();
         player::State st = player::state();
+        if (st == player::FAILED && !failed_) { menu_.open = false; reset_focus(); }
+        failed_ = st == player::FAILED;
 
         std::string art = player::artwork_key();
         if (art.empty()) art = src.artwork;
@@ -1448,7 +1641,7 @@ public:
 
             // Text block
             float y = 170;
-            if (player::live()) {
+            if (st != player::FAILED && player::live()) {
                 Rect badge(x, y, std::max(64.0f, text::measure(font::caption, tr("LIVE")) + 36), 28);
                 gfx::fill_rrect(badge, 7, t.bad);
                 gfx::fill_circle(badge.x + 14, badge.cy(), 4 + 1.5f * (0.5f + 0.5f * std::sin((float)ui::time() * 4)), gfx::WHITE);
@@ -1470,6 +1663,15 @@ public:
                 text::icon(ic::GRAPHIC_EQ, 22, x + 11, y + 13, t.accent);
                 text::draw_fit(font::body_bold, x + 32, y, w - 32, icy, t.text);
                 y += 34;
+            }
+
+            if (st == player::FAILED) {
+                const Rect error_box(x, std::max(400.0f, y + 18), w, 144);
+                gfx::fill_rrect(error_box, 16, t.bad.alpha(0.10f));
+                text::icon(ic::ERROR_OUTLINE, 26, error_box.x + 27, error_box.y + 32, t.bad);
+                text::draw_wrapped(font::body_bold, Rect(error_box.x + 54, error_box.y + 16,
+                                   error_box.w - 72, error_box.h - 32), player::error(), t.bad, 4);
+                return;  // failed audio has neither a visualizer nor a progress row
             }
 
             // Visualizer
@@ -1497,10 +1699,22 @@ public:
         view_button(id("np_view_button"), Rect(W - 64 - view_button_width(), 28, view_button_width(), 52),
                     id("np_controls"), !menu_.open);
 
+        if (st == player::FAILED) {
+            const Id recovery = id("np_recovery");
+            const float retry_w = measure_button(tr("Retry"), ic::REFRESH);
+            const float back_w = measure_button(tr("Back"), ic::ARROW_BACK);
+            if (button(id(recovery, "retry"), Rect(x, 606, retry_w, 48), tr("Retry"), ic::REFRESH,
+                       BTN_PRIMARY, recovery, F_DEFAULT)) player::retry();
+            if (button(id(recovery, "back"), Rect(x + retry_w + 16, 606, back_w, 48), tr("Back"), ic::ARROW_BACK,
+                       BTN_NORMAL, recovery)) { player::close(); app::pop(); return; }
+            hint_bar({{"A", tr("Select")}, {"B", tr("Back")}});
+            return;
+        }
+
         // Controls
         Id g = id("np_controls");
         float cy = 630, cx = x + 36;
-        bool paused = st == player::PAUSED;
+        bool paused = st == player::PAUSED || st == player::ENDED;
         if (player::has_previous() || player::seekable()) {
             if (icon_button(id(g, "prev"), cx, cy, 28, ic::SKIP_PREV, g)) player::previous();
             cx += 84;
@@ -1524,6 +1738,17 @@ public:
             cx += 84;
         }
         if (icon_button(id(g, "sleep"), cx, cy, 28, ic::SCHEDULE, g, 0, sleep_timer::active())) show_sleep_timer_menu();
+        // A radio station that is playing can be kept among the favorites from here (the Radio page has it first).
+        radio::Station station;
+        if (src.service == "radio" && radio::now_playing(station) && station.uuid == src.id) {
+            cx += 84;
+            const bool fav = radio::is_favorite(station);
+            if (icon_button(id(g, "fav"), cx, cy, 28, fav ? ic::FAVORITE : ic::FAVORITE_BORDER, g, 0, fav)) {
+                const bool on = radio::toggle_favorite(station);
+                toast(on ? util::fmt(tr("Added %s to favorites"), station.name.c_str()) : tr("Removed from favorites"),
+                      on ? ic::FAVORITE : ic::FAVORITE_BORDER);
+            }
+        }
         if (split) {
             const int sound = pad_views::remote_sound();
             const char* label = sound == 1 ? tr("Sound: GamePad only") : sound == 2 ? tr("Sound: TV and GamePad") : tr("Sound: TV only");
@@ -1531,11 +1756,6 @@ public:
                 pad_views::cycle_remote_sound();
         }
         if (st == player::OPENING || st == player::BUFFERING) spinner(sr.cx(), sr.cy(), 30, gfx::WHITE, 5);
-        if (st == player::FAILED) {
-            text::icon(ic::ERROR_OUTLINE, 22, x + 11, 600 - 60, t.bad);
-            text::draw_fit(font::body_bold, x + 30, 600 - 72, w, player::error(), t.bad);
-        }
-
         hint_bar({{"B", tr("Back")}, {"L", "-15s"}, {"R", "+30s"}});
         Input& in = input();
         if (!menu_.frame()) {  // on top of everything
@@ -1546,6 +1766,7 @@ public:
 
 private:
     TrackMenu menu_;
+    bool failed_ = false;
 };
 
 }  // namespace
@@ -1555,6 +1776,9 @@ std::unique_ptr<app::Screen> make_video_player(std::function<void()> choose_sour
     return std::make_unique<VideoPlayerScreen>(std::move(choose_source), std::move(play_related));
 }
 void play_video(const player::Source& src) {
+    // A live player's screen may still be underneath a channel page. Its IRC
+    // connection must not continue when that page starts an archived video.
+    if (src.service == "twitch_vod") twitch_chat::stop();
     player::open(src);
     app::push(std::make_unique<VideoPlayerScreen>());
     audio::play(audio::SFX_OPEN, 0.7f);

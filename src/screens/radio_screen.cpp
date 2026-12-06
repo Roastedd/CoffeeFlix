@@ -1,3 +1,4 @@
+#include <atomic>
 // Internet radio: favorites, local and worldwide top stations, genres, search.
 #include "core/i18n.hpp"
 #include "core/store.hpp"
@@ -33,6 +34,7 @@ struct StationLoader {
 CardInfo station_card(const radio::Station& s) {
     CardInfo c;
     c.image = s.favicon;
+    c.cache_image = true;
     c.image_w = 240;
     c.title = s.name;
     std::string meta = s.country;
@@ -43,12 +45,16 @@ CardInfo station_card(const radio::Station& s) {
     return c;
 }
 
+// Set when a favorite was added or removed, or a station was played: the Radio page reads its lists again.
+std::atomic<bool> g_lists_changed{true};
+
 void play_station(const radio::Station& s) {
-    play_audio(radio::make_source(s));
+    play_radio_station(s);
 }
 
 void fav_station(const radio::Station& s) {
     bool on = radio::toggle_favorite(s);
+    g_lists_changed = true;
     toast(on ? util::fmt(tr("Added %s to favorites"), s.name.c_str()) : tr("Removed from favorites"),
           on ? ic::FAVORITE : ic::FAVORITE_BORDER);
 }
@@ -106,6 +112,7 @@ public:
         if (radio::has_taste()) mine_.load([] { return radio::for_you(); });
     }
     app::Section section() const override { return app::SEC_RADIO; }
+    void on_enter() override { g_lists_changed = true; }
 
     void frame() override {
         const Theme& t = theme();
@@ -133,11 +140,31 @@ public:
             }
             cx += w + 12;
         }
-        y += 72;
+        y += 66;
+        if (chip(id(top, "add"), Rect(x0, y, text::measure(font::small_bold, tr("Add your own station")) + 58, 42), tr("Add your own station"), false, top,
+                 ic::ADD))
+            add_own_station();
+        y += 66;
         if (focus_in_group(top)) page_.focus_range(0, y + page_.scroll());
 
-        auto favs = radio::favorites();
-        if (!favs.empty()) y += station_shelf(id(g, "favs"), x0, y, tr("Your favorites"), favs, false) + 10;
+        // Yours first: what was kept as a favorite (X on a station, or the heart while it plays), then what played lately.
+        // Read from the store every half second (and at once after a change), not every frame: they are parsed from JSON.
+        if (g_lists_changed.exchange(false) || ++tick_ % 30 == 0) {
+            favs_ = radio::favorites();
+            recent_ = radio::recent();
+        }
+        const auto& favs = favs_;
+        if (!favs.empty()) {
+            y += station_shelf(id(g, "favs"), x0, y, tr("Your favorites"), favs, false) + 10;
+        } else {
+            text::draw(font::title, x0, y, tr("Your favorites"), t.text);
+            y += 44;
+            text::draw_wrapped(font::body, Rect(x0, y, W - x0 - 80, 60),
+                               tr("Press X on a station, or the heart while it plays, to keep it here for next time."), t.text2, 2);
+            y += 76;
+        }
+        if (!recent_.empty()) y += station_shelf(id(g, "recent"), x0, y, tr("Recently played"), recent_, false) + 10;
+        if (country_ == "GB") y += station_shelf(id(g, "bbclocal"), x0, y, tr("BBC local radio"), radio::bbc_local(), false) + 10;
         if (top_.loaded && top_.list.items.empty() && local_.loaded && local_.list.items.empty() && !top_.list.error.empty()) {
             if (empty_state_action(id(g, "retry"), Rect(x0, y, W - x0 - 60, 280), ic::WIFI_OFF, tr("Couldn't reach the radio directory"),
                                    top_.list.error.c_str())) {
@@ -157,6 +184,25 @@ public:
     }
 
 private:
+    // A name, then the address of its stream: kept as a favorite and played.
+    static void add_own_station() {
+        prompt_text(tr("Name of the station"), "", tr("For example: My local radio"), [](std::string name) {
+            prompt_text(tr("Address of the stream"), "http://", tr("It starts with http:// or https://"),
+                        [name](std::string url) {
+                            radio::Station st;
+                            std::string error;
+                            if (!radio::make_custom(name, url, st, error)) {
+                                toast(error, ic::ERROR_OUTLINE);
+                                return;
+                            }
+                            if (!radio::is_favorite(st)) radio::toggle_favorite(st);
+                            toast(util::fmt(tr("Added %s to favorites"), st.name.c_str()), ic::FAVORITE);
+                            play_station(st);
+                        },
+                        false, true);
+        });
+    }
+
     float station_shelf(Id sid, float x, float y, const char* title, const std::vector<radio::Station>& items, bool loading) {
         ShelfSpec s;
         s.title_str = title;
@@ -171,6 +217,8 @@ private:
     }
 
     std::string country_;
+    std::vector<radio::Station> favs_, recent_;
+    int tick_ = 0;
     StationLoader local_, top_, mine_;
     Page page_;
 };
@@ -178,6 +226,24 @@ private:
 }  // namespace
 
 std::unique_ptr<app::Screen> make_radio() { return std::make_unique<RadioScreen>(); }
+
+void play_radio_station(const radio::Station& station) {
+    if (!radio::has_source_choice(station)) {
+        g_lists_changed = true;
+        play_audio(radio::make_source(station));
+        return;
+    }
+    show_menu(station.name, tr("Choose the station source"), {
+        {tr("Play station recording"), ic::AUDIOTRACK, [station] {
+            g_lists_changed = true;
+            play_audio(radio::make_source(station, radio::StationSource::RECORDING));
+        }, tr("A recording from the station's website. Playback ends when it finishes.")},
+        {tr("Try live feed"), ic::RADIO, [station] {
+            g_lists_changed = true;
+            play_audio(radio::make_source(station, radio::StationSource::LIVE_FEED));
+        }, ""}
+    });
+}
 
 std::unique_ptr<app::Screen> make_radio_search(const std::string& q) {
     return std::make_unique<StationGridScreen>("\xE2\x80\x9C" + q + "\xE2\x80\x9D", [q] { return radio::search(q); });
