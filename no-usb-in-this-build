@@ -1,0 +1,1 @@
+This file switches USB off in this repository's builds (see the Makefile). Keep it.

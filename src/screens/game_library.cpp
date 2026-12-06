@@ -12,7 +12,10 @@
 #include <sys/stat.h>
 #include <utility>
 
+#include "app/dev_log.hpp"
 #include "core/i18n.hpp"
+#include "core/trail.hpp"
+#include "logger/logger.hpp"
 #include "core/json.hpp"
 #include "core/util.hpp"
 #include "gfx/text.hpp"
@@ -235,11 +238,16 @@ Result scan(const std::shared_ptr<Progress>& progress, bool full) {
             } else if (!game.path.empty()) {
                 game.icon = game.path + "/meta/iconTex.tga";
             }
+            log_message(LOG_OK, "Games", "%s %016llX type %08x %s: %s, path \"%s\", icon \"%s\"", disk ? "USB" : "internal",
+                        (unsigned long long)item.titleId, (unsigned)item.appType, wii ? "Wii VC" : "Wii U", game.name.c_str(),
+                        game.path.c_str(), game.icon.c_str());
             result.games.push_back(std::move(game));
         }
     }
     MCP_Close(handle);
     for (const Game& game : old) if (!scanned[game.usb]) result.games.push_back(game);
+    log_message(LOG_OK, "Games", "Scan done: %d games (internal %s, USB %s)", (int)result.games.size(), scanned[0] ? "read" : "not read",
+                scanned[1] ? "read" : "not read");
     if (!scanned[0] && !scanned[1]) { result.failed = true; result.games = old; return result; }
     std::sort(result.games.begin(), result.games.end(), [](const Game& a, const Game& b) {
         if (a.name == b.name) return a.usb < b.usb;
@@ -266,8 +274,12 @@ Result scan(const std::shared_ptr<Progress>& progress, bool full) {
     return result;
 }
 
-void launch(const Game& game, int option) {
+void launch(const Game& game, int option, bool by_path) {
 #ifdef __WIIU__
+    log_message(LOG_OK, "Games", "Launching %016llX \"%s\" (%s, mode %d, %s, path \"%s\")", (unsigned long long)game.titleId,
+                game.name.c_str(), game.wii ? "Wii VC" : "Wii U", option, by_path ? "by its path" : "by its title id", game.path.c_str());
+    trail::step("game: launching %016llX", (unsigned long long)game.titleId);
+    dev_log::flush_now();
     if (game.wii) {
         const bool useGamePad = option == 0 && game.gamepad;
         const CmptScreenType screen = useGamePad ? CMPT_SCREEN_TYPE_BOTH :
@@ -278,17 +290,27 @@ void launch(const Game& game, int option) {
             return;
         }
         if (CMPTCheckScreenState() < 0 && screen != CMPT_SCREEN_TYPE_DRC) CMPTAcctSetScreenType(CMPT_SCREEN_TYPE_DRC);
-        if (!game.path.empty()) {
-            Record(game, option);
-            _SYSLaunchTitleByPathFromLauncher(game.path.c_str(), static_cast<uint32_t>(game.path.size()));
-            return;
-        }
     }
     Record(game, option);
-    SYSLaunchTitle(game.titleId);
+    // The console's own launch splash (the Home Button Menu drawing it) crashes the console when the call comes from
+    // an app run through Aroma (Wii U Menu: "PROGRAM HALT" in hbm, seen in the syslog), so the call that skips it is
+    // used. The app does not close itself: the console asks it to, once it has the foreground.
+    if (by_path && !game.path.empty()) {
+        log_message(LOG_OK, "Games", "Asking the launcher to start it by its path");
+        dev_log::flush_now();
+        _SYSLaunchTitleByPathFromLauncher(game.path.c_str(), static_cast<uint32_t>(game.path.size()));
+    } else {
+        log_message(LOG_OK, "Games", "Asking the system to start it by its title id, without the launch splash");
+        dev_log::flush_now();
+        _SYSLaunchTitleWithStdArgsInNoSplash(game.titleId, nullptr);
+    }
+    trail::step("game: system asked");
+    log_message(LOG_OK, "Games", "The system call returned; the app waits for the console's messages");
+    dev_log::flush_now();
 #else
     (void)game;
     (void)option;
+    (void)by_path;
 #endif
 }
 

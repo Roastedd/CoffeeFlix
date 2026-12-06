@@ -13,12 +13,25 @@ namespace store {
 
 void load(const std::string& path);
 void save_now();
+bool save_now_checked();  // synchronous save; false when the data could not be written
 void tick();  // call once per frame; saves in the background a few seconds after the last change
 
 // Sign-ins belong to the Wii U user CoffeeFlix runs as (platform::user_id): their settings and
 // favorite lists are kept apart for each user, the rest is everyone's. Call once, after load();
 // sign-ins saved before there was one set per user go to the first user to start CoffeeFlix.
 void set_user(const std::string& id);
+
+// A worker's settings owner. The revision also changes when switching away and back,
+// so a late response cannot sign an account back in after a profile change.
+struct Context {
+    std::string user, profile;
+    uint64_t revision = 0;
+    bool operator==(const Context&) const = default;
+};
+Context context();
+bool context_current(const Context& owner);
+std::string get_str_in_context(const Context& owner, const char* key, const std::string& def = "");
+bool set_str_in_context(const Context& owner, const char* key, const std::string& value);
 
 // --- profiles -----------------------------------------------------------------
 // "Who's watching": the console user's own profile ("main", always there) and up to four more. A profile
@@ -107,5 +120,8 @@ uint32_t resume_version();
 // --- recent searches ---------------------------------------------------------------
 std::vector<std::string> recent_searches(const char* service);
 void add_recent_search(const char* service, const std::string& q);
+// One search forgotten, or all of a service's. (The list keeps the last 20, newest first.)
+void remove_recent_search(const char* service, const std::string& q);
+void clear_recent_searches(const char* service);
 
 }  // namespace store

@@ -97,5 +97,6 @@ constexpr int CHEVRON_RIGHT = 0xe5cc, CHEVRON_LEFT = 0xe5cb, EXPAND_MORE = 0xe5c
               ROTATE_RIGHT = 0xe41a, SLIDESHOW = 0xe41b, FILE_DOWNLOAD = 0xe2c4, SYSTEM_UPDATE = 0xe62a, RESTORE = 0xe8b3, NEW_RELEASES = 0xe031,
               VERIFIED = 0xef76, RADIO_CHECKED = 0xe837, RADIO_UNCHECKED = 0xe836, COMMENT = 0xe0b9,
               THUMB_UP = 0xe8dc, PUSH_PIN = 0xf10d, SYNC = 0xe627, FULLSCREEN_EXIT = 0xe5d1,
-              SUBDIRECTORY_ARROW_RIGHT = 0xe5da, CLOUD_UPLOAD = 0xe2c3, CLOUD_DONE = 0xe2bf, FORUM = 0xe0bf;
+              SUBDIRECTORY_ARROW_RIGHT = 0xe5da, CLOUD_UPLOAD = 0xe2c3, CLOUD_DONE = 0xe2bf, FORUM = 0xe0bf,
+              SENTIMENT_SATISFIED = 0xe813;
 }  // namespace ic

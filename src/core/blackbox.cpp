@@ -13,6 +13,7 @@
 
 #include "core/cpu.hpp"
 #include "core/heartbeat.hpp"
+#include "core/io_marker.hpp"
 #include "core/util.hpp"
 #include "logger/logger.hpp"
 #include "platform/platform.hpp"
@@ -23,7 +24,7 @@ namespace {
 
 constexpr const char* FILE_NAME = "blackbox.txt";
 constexpr const char* PREVIOUS_NAME = "blackbox-previous.txt";
-constexpr int SLOTS = 3;         // the records the file keeps
+constexpr int SLOTS = 5;         // the records the file keeps
 constexpr size_t RECORD = 2800;  // each, with a line for each thread
 
 // Never destroyed (the thread may be in the middle of a record as the process ends), and plain
@@ -75,6 +76,8 @@ void tick(State& s) {
     put(record, used, "== %lu.%03lu s: frame %u, last phase %s ended %u ms ago; log: called %u, queued %u, written %u\n", ms / 1000,
         ms % 1000, (unsigned)beat.frames, beat.phase ? beat.phase : "none", (unsigned)beat.phase_ms_ago, (unsigned)log.called,
         (unsigned)log.queued, (unsigned)log.written);
+    if (used < RECORD - 1) used += platform::describe_gpu(record + used, RECORD - used);
+    if (used < RECORD - 1) used += iomark::describe(record + used, RECORD - used);
     if (used < RECORD - 1) used += cpu::where(record + used, RECORD - used);
     s.lengths[n % SLOTS] = used;
     write_file(s, n);
@@ -103,7 +106,7 @@ std::string report_last_run(const std::string& dir) {
     std::remove(previous.c_str());
     std::rename(path.c_str(), previous.c_str());
     if (text.empty()) return "";
-    log_message(LOG_WARNING, "Blackbox", "The last run's black box, a record every few seconds (R running, r ready, W waiting, S suspended), the last three:");
+    log_message(LOG_WARNING, "Blackbox", "The last run's black box, a record every few seconds (R running, r ready, W waiting, S suspended), the last five:");
     size_t at = 0;
     while (at < text.size()) {
         size_t end = text.find('\n', at);

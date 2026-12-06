@@ -8,6 +8,8 @@
 #include "core/util.hpp"
 #include "gfx/anim.hpp"
 #include "gfx/images.hpp"
+#include "player/player.hpp"
+#include "services/yt_chapters.hpp"
 #include "screens/youtube_common.hpp"
 #include "ui/ui.hpp"
 
@@ -27,6 +29,7 @@ struct List {
     std::vector<youtube::Comment> items;
     std::vector<std::vector<std::string>> lines;  // each comment's text, wrapped once
     std::vector<bool> expanded;
+    std::vector<int> stamp_next;  // per comment: which of its times A jumps to next
     std::string continuation, count, error;
     bool loading = false, loaded = false, off = false;
     float wrap_w = 0;
@@ -37,12 +40,33 @@ struct List {
         items.clear();
         lines.clear();
         expanded.clear();
+        stamp_next.clear();
         continuation.clear();
         count.clear();
         error.clear();
         loading = loaded = off = false;
     }
 };
+
+// A time in a comment that the playing video has: a tap on it, or A on the comment, jumps there.
+struct StampHit {
+    Rect r;
+    double seconds = 0;
+};
+
+// The times in `text` that fall inside the video.
+std::vector<youtube::Stamp> usable_stamps(const std::string& text) {
+    std::vector<youtube::Stamp> out;
+    const double dur = player::duration();
+    for (const youtube::Stamp& s : youtube::find_stamps(text))
+        if (dur <= 0 || s.seconds < dur - 1) out.push_back(s);
+    return out;
+}
+
+void jump_to(double seconds) {
+    player::seek(seconds);
+    ui::toast(util::fmt(tr("Jumped to %s"), util::format_duration(seconds).c_str()), ic::PLAY);
+}
 
 // "2,457,632 Comments" -> "2,457,632"
 std::string count_number(const std::string& s) {
@@ -60,6 +84,8 @@ struct CommentsPanel::Impl {
     bool in_replies = false;
     bool want_focus = false;
     Id main_focus = 0;        // focus to go back to from the replies
+    std::vector<StampHit> hits;  // this frame's times on screen
+    bool can_jump = false;       // the video this list belongs to is the one playing, and can be sought
 
     List& list() { return in_replies ? replies : main; }
 
@@ -124,6 +150,34 @@ struct CommentsPanel::Impl {
             l.lines.push_back(text::wrap(TEXT_FONT, l.items[i].text, w - indent(l, i), 60));
             l.expanded.push_back(false);
         }
+        l.stamp_next.resize(l.items.size(), 0);
+    }
+
+    // One line of a comment, with the times in the accent colour and underlined when they can be jumped to.
+    void draw_line(const std::string& line, float x, float y, float lh) {
+        const Theme& t = theme();
+        const std::vector<youtube::Stamp> stamps = can_jump ? usable_stamps(line) : std::vector<youtube::Stamp>();
+        if (stamps.empty()) {
+            text::draw(TEXT_FONT, x, y, line, t.text);
+            return;
+        }
+        size_t at = 0;
+        float cx = x;
+        for (const youtube::Stamp& s : stamps) {
+            if (s.pos > at) {
+                const std::string before = line.substr(at, s.pos - at);
+                text::draw(TEXT_FONT, cx, y, before, t.text);
+                cx += text::measure(TEXT_FONT, before);
+            }
+            const std::string token = line.substr(s.pos, s.len);
+            const float w = text::measure(TEXT_FONT, token);
+            text::draw(TEXT_FONT, cx, y, token, t.accent);
+            gfx::fill_rect(Rect(cx, y + lh - 5, w, 1.5f), t.accent.alpha(0.7f));
+            hits.push_back({Rect(cx - 6, y - 4, w + 12, lh + 4), s.seconds});
+            cx += w;
+            at = s.pos + s.len;
+        }
+        if (at < line.size()) text::draw(TEXT_FONT, cx, y, line.substr(at), t.text);
     }
 
     float item_height(const List& l, size_t i) const {
@@ -184,8 +238,9 @@ struct CommentsPanel::Impl {
         const auto& lines = l.lines[i];
         bool more = lines.size() > (size_t)COLLAPSED_LINES && !l.expanded[i];
         size_t shown = more ? COLLAPSED_LINES : lines.size();
+        const size_t hits_before = hits.size();
         for (size_t k = 0; k < shown; k++) {
-            if (y + lh > 0 && y < H) text::draw(TEXT_FONT, x0, y, lines[k], t.text);
+            if (y + lh > 0 && y < H) draw_line(lines[k], x0, y, lh);
             y += lh;
         }
         if (more) {
@@ -214,10 +269,18 @@ struct CommentsPanel::Impl {
             text::icon(ic::SUBDIRECTORY_ARROW_RIGHT, 17, fx + 8, y + 12, t.accent);
             text::draw(font::caption, fx + 20, y + 4, r, t.accent);
         }
+        // A tap right on a time jumps there (a finger or the pointer); the whole comment's tap is then not one on the comment.
+        const Input& in = input();
+        if (in.tap)
+            for (size_t h = hits_before; h < hits.size(); h++)
+                if (hits[h].r.contains(in.tx, in.ty)) {
+                    jump_to(hits[h].seconds);
+                    return false;
+                }
         return it.clicked;
     }
 
-    void frame(const Rect& r, float alpha) {
+    void frame(const Rect& r, float alpha, const char* switch_label, const std::function<void()>& switch_to) {
         const Theme& t = theme();
         if (alpha <= 0.01f) return;
         gfx::push_alpha(alpha);
@@ -225,6 +288,12 @@ struct CommentsPanel::Impl {
         gfx::fill_rect(r, Color(16, 13, 21, 246));
 
         List& l = list();
+        hits.clear();
+        {
+            const player::Source playing = player::source();
+            can_jump = playing.service == "youtube" && playing.id == video_id && !player::live() && player::seekable() &&
+                       player::duration() > 0;
+        }
         Id g = id("yt_comments");
         float y = r.y + 32;
         float hx = r.x + PAD;
@@ -237,6 +306,10 @@ struct CommentsPanel::Impl {
                 std::string n = count_number(main.count);
                 float nx = hx + text::measure(font::title, tr("Comments")) + 12;
                 text::draw(font::body, nx, y + 5, n, t.text2);
+            }
+            if (switch_label && switch_to) {  // to Up next
+                const float w = text::measure(font::small_bold, switch_label) + 56;
+                if (chip(id(g, "switch"), Rect(r.r() - PAD - w, y - 6, w, 40), switch_label, false, id(g, "head"), ic::PLAYLIST_PLAY)) switch_to();
             }
         }
         y += 50;
@@ -304,9 +377,16 @@ struct CommentsPanel::Impl {
             if (clicked) {
                 // A: the whole text first, then the replies.
                 bool truncated = lp->lines[i].size() > (size_t)COLLAPSED_LINES && !lp->expanded[i];
+                const bool has_replies = !in_replies && !lp->items[i].replies_token.empty() && !lp->items[i].replies.empty();
+                const std::vector<youtube::Stamp> stamps = can_jump && !truncated ? usable_stamps(lp->items[i].text) : std::vector<youtube::Stamp>();
                 if (truncated) {
                     lp->expanded[i] = true;
-                } else if (!in_replies && !lp->items[i].replies_token.empty() && !lp->items[i].replies.empty()) {
+                } else if (!stamps.empty() && (!has_replies || lp->stamp_next[i] < (int)stamps.size())) {
+                    // Then each press goes to the next time in the comment; once they are all done, the replies.
+                    jump_to(stamps[(size_t)lp->stamp_next[i] % stamps.size()].seconds);
+                    lp->stamp_next[i] = has_replies ? lp->stamp_next[i] + 1 : (int)(((size_t)lp->stamp_next[i] + 1) % stamps.size());
+                } else if (has_replies) {
+                    lp->stamp_next[i] = 0;
                     open_replies(lp->items[i]);
                     break;
                 }
@@ -363,7 +443,9 @@ void CommentsPanel::show(const std::string& video_id) {
     p.want_focus = true;
 }
 
-void CommentsPanel::frame(const Rect& r, float alpha) { p_->frame(r, alpha); }
+void CommentsPanel::frame(const Rect& r, float alpha, const char* switch_label, const std::function<void()>& switch_to) {
+    p_->frame(r, alpha, switch_label, switch_to);
+}
 
 bool CommentsPanel::back() { return p_->back(); }
 

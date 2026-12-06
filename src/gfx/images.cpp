@@ -2,6 +2,9 @@
 
 #include <SDL2/SDL_image.h>
 
+#include <dirent.h>
+#include <sys/stat.h>
+
 #include <algorithm>
 #include <memory>
 #include <mutex>
@@ -10,12 +13,14 @@
 
 #include "core/http.hpp"
 #include "core/tasks.hpp"
+#include "core/thumb_pack.hpp"
 #include "core/util.hpp"
 #include "gfx/focus.hpp"
 #include "gfx/gfx.hpp"
 #include "gfx/jpeg_tools.hpp"
 #include "gfx/thumb_cache.hpp"
 #include "logger/logger.hpp"
+#include "platform/platform.hpp"
 #include "player/thumbnailer.hpp"
 #include "services/smb.hpp"
 
@@ -40,6 +45,54 @@ struct Entry {
 };
 
 std::mutex g_m;
+
+// Logos from sites (radio stations: dozens at once, from as many servers, each a handshake and a download on this Wi-Fi) are
+// kept on the card: the next time they are there at once. Only small ones (a 700 KB logo is not worth the minute), the oldest
+// dropped past 400.
+constexpr size_t LOGO_MAX_BYTES = 300u << 10;
+constexpr size_t LOGO_FILES = 400;
+std::mutex g_logo_m;
+int g_logo_stores = -1;
+
+std::string logo_dir() { return util::join_path(platform::data_dir(), "logos"); }
+
+std::string logo_file(const std::string& url) {
+    const uint64_t h = util::hash64(url);
+    std::string name;
+    for (int i = 60; i >= 0; i -= 4) name += "0123456789abcdef"[(h >> i) & 15];
+    return util::join_path(logo_dir(), name + ".img");
+}
+
+void logo_prune() {
+    struct Item { std::string path; long long mtime; };
+    std::vector<Item> items;
+    if (DIR* d = opendir(logo_dir().c_str())) {
+        while (dirent* de = readdir(d)) {
+            const std::string name = de->d_name;
+            if (name.size() < 5 || name.compare(name.size() - 4, 4, ".img") != 0) continue;
+            struct stat st;
+            const std::string path = util::join_path(logo_dir(), name);
+            if (stat(path.c_str(), &st) == 0) items.push_back({path, (long long)st.st_mtime});
+        }
+        closedir(d);
+    }
+    if (items.size() <= LOGO_FILES) return;
+    std::sort(items.begin(), items.end(), [](const Item& a, const Item& b) { return a.mtime < b.mtime; });
+    const size_t drop = items.size() - LOGO_FILES * 9 / 10;
+    for (size_t i = 0; i < drop; i++) remove(items[i].path.c_str());
+}
+
+void logo_store(const std::string& url, const std::string& bytes) {
+    if (bytes.size() < 100 || bytes.size() > LOGO_MAX_BYTES) return;
+    std::lock_guard<std::mutex> lk(g_logo_m);
+    util::make_dirs(logo_dir());
+    util::write_file_atomic(logo_file(url), bytes);
+    if (g_logo_stores < 0 || ++g_logo_stores >= 50) {
+        g_logo_stores = 0;
+        logo_prune();
+    }
+}
+std::mutex g_card_m;   // one picture at a time is read from the card and decoded
 std::unordered_map<std::string, std::shared_ptr<Entry>> g_entries;
 std::vector<std::shared_ptr<Entry>> g_ready_to_upload;
 std::unordered_map<std::string, focus::Focus> g_focus;   // where the people are in the photos asked for with FOCUS
@@ -305,6 +358,19 @@ SDL_Surface* decode(const std::string& data, int max_w, int max_h, int flags, bo
 
 namespace {
 
+// Pictures from a site (the posters and video thumbnails of the pages) are kept in the thumbnail pack as they came, so the next
+// visit to a page shows them at once instead of opening a connection (a TLS handshake is a second of processor on the Wii U)
+// for each. Live previews change under the same address and are never kept; anything a site sends bigger than 300 KB is not.
+constexpr uint64_t REMOTE_STAMP = 0x52454d4f54453031ull;  // "REMOTE01"
+constexpr int64_t REMOTE_MAX_AGE = 14 * 86400;
+constexpr size_t REMOTE_KEEP_MAX = 300 << 10;
+bool remote_kept(const std::string& url) {
+    if (!util::starts_with(url, "http://") && !util::starts_with(url, "https://")) return false;
+    return url.find("previews-ttv") == std::string::npos && url.find("live_user") == std::string::npos && url.find("/live") == std::string::npos &&
+           url.find("thumb") != 0;
+}
+uint64_t remote_key(const std::string& url) { return util::hash64("remote|" + url); }
+
 void load_job(std::shared_ptr<Entry> e) {
     tasks::submit(tasks::IMAGES, [e]() -> std::function<void()> {
         {
@@ -334,19 +400,33 @@ void load_job(std::shared_ptr<Entry> e) {
             }
             return nullptr;
         }
+        // One picture at a time is read from the card and decoded (the console's card is one device, and two 8 MB reads and two decodes
+        // at once, paging through photos, were what the black box found under the console's last stops).
+        std::unique_lock<std::mutex> card(g_card_m, std::defer_lock);
         std::string local_path;  // a file on the card: its small version is kept for the next time
+        bool fetched = false;  // from a site just now (and not from the card)
+        bool from_pack = false;  // the copy kept from an earlier visit
         if (util::starts_with(e->url, "http://") || util::starts_with(e->url, "https://")) {
-            http::Request req;
-            req.url = e->url;
-            req.timeout = 20;
-            req.max_bytes = 12u << 20;
-            http::Response r = http::perform(req);
-            ok = r.ok();
-            data = std::move(r.body);
+            if ((e->flags & CACHE) && util::read_file(logo_file(e->url), data) && !data.empty()) {
+                ok = true;
+            } else if (remote_kept(e->url) && thumb_pack::get(remote_key(e->url), REMOTE_STAMP, data, REMOTE_MAX_AGE) && !data.empty()) {
+                ok = true;  // seen before, in the last two weeks: no connection, no handshake, no waiting for the site
+                from_pack = true;
+            } else {
+                http::Request req;
+                req.url = e->url;
+                req.timeout = 20;
+                req.max_bytes = (e->flags & CACHE) ? LOGO_MAX_BYTES : 12u << 20;
+                http::Response r = http::perform(req);
+                ok = r.ok();
+                data = std::move(r.body);
+                fetched = true;
+            }
         } else if (smb::is_url(e->url)) {
             ok = smb::read_file(e->url, data);
         } else {
             local_path = util::starts_with(e->url, "file://") ? e->url.substr(7) : e->url;
+            card.lock();
             // Photos in a grid: the kept small version, else the camera's own preview at once (from the first bytes of the
             // file) while the picture itself is read and decoded.
             const std::string ext = util::file_extension(local_path);
@@ -373,6 +453,8 @@ void load_job(std::shared_ptr<Entry> e) {
             ok = util::read_file(local_path, data);
         }
         SDL_Surface* s = ok ? decode(data, e->max_w, e->max_h, e->flags, util::ends_with(e->url, ".tga")) : nullptr;
+        if (card.owns_lock()) card.unlock();
+        if (!s && from_pack) thumb_pack::forget(remote_key(e->url));  // a damaged copy is not kept
         if (s && (e->flags & FOCUS)) {
             const focus::Focus f = focus::analyze(s);
             std::lock_guard<std::mutex> lk(g_m);
@@ -380,6 +462,9 @@ void load_job(std::shared_ptr<Entry> e) {
             g_focus[e->url] = f;
         }
         const bool hopeless = ok && !s && too_big(data);  // asking again gets the same picture
+        if (s && fetched && (e->flags & CACHE)) logo_store(e->url, data);
+        else if (s && fetched && remote_kept(e->url) && data.size() <= REMOTE_KEEP_MAX) thumb_pack::put(remote_key(e->url), REMOTE_STAMP, data);
+        std::string().swap(data);   // the file's bytes (8 MB for a phone photo) are not needed any more
         if (s && !local_path.empty() && !(e->flags & BLUR) && e->max_w > 0 && e->max_w <= 640 &&
             (util::file_extension(local_path) == "jpg" || util::file_extension(local_path) == "jpeg"))
             thumb_cache::store(local_path, e->max_w, e->max_h, s);
@@ -390,7 +475,9 @@ void load_job(std::shared_ptr<Entry> e) {
             e->state = READY;  // the preview stays: the picture couldn't be had
         } else {
             e->state = FAILED;
-            e->failed_at = util::now_seconds() + (hopeless ? 1e9 : 0);  // 1e9: never asked for again
+            // 1e9: never asked for again. A logo that did not come (a site that is down, one too big) is asked for again in 10 minutes
+            // and not in 45 s: its station card is on screen all the while.
+            e->failed_at = util::now_seconds() + (hopeless ? 1e9 : (e->flags & CACHE) ? 555 : 0);
             e->img.failed = true;
         }
         return nullptr;

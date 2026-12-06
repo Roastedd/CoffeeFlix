@@ -7,6 +7,7 @@
 #include "core/util.hpp"
 #include "gfx/anim.hpp"
 #include "gfx/images.hpp"
+#include "platform/usb_drive.hpp"
 #include "player/player.hpp"
 #include "app/greeting.hpp"
 #include "app/personal.hpp"
@@ -20,6 +21,7 @@
 #include "services/podcasts.hpp"
 #include "services/radio.hpp"
 #include "services/twitch.hpp"
+#include "services/twitch_vod.hpp"
 #include "services/youtube.hpp"
 #include "services/yt_recs.hpp"
 #include "screens/youtube_common.hpp"
@@ -66,6 +68,11 @@ HomeItem from_resume(const store::Resume& r) {
         v.channel = r.subtitle;
         h.open = [v] { yt::play(v); };
         h.more = [v] { yt::video_menu(v); };
+    } else if (r.service == "twitch_vod") {
+        h.icon = ic::VIDEO_LIBRARY;
+        h.service = "Twitch";
+        h.image = h.hero = r.image;
+        h.open = [r] { play_video(twitch_vod::source_from_resume(r)); };
     } else if (r.service == "podcast") {
         h.icon = ic::PODCASTS;
         h.service = tr("Podcast");
@@ -149,7 +156,7 @@ HomeItem from_station(const radio::Station& s) {
     h.description = s.tags;
     h.image = h.hero = s.favicon;
     h.live = false;
-    h.open = [s] { play_audio(radio::make_source(s)); };
+    h.open = [s] { play_radio_station(s); };
     return h;
 }
 
@@ -190,6 +197,7 @@ public:
         const Theme& t = theme();
         float x0 = content_x();
         Id g = id("home");
+        poll_disc();
         build_rows();
 
         // --- hero -------------------------------------------------------------------
@@ -198,6 +206,7 @@ public:
         const HomeItem* f = focused_item();
         std::string hero = f ? f->hero : "";
 #ifdef __WIIU__
+        // A game's wide picture may be missing: its icon stands in.
         if (f && f->service == "Games" && !hero.empty()) {
             const images::Image* art = images::get(hero, 1280, 720);
             if (art && art->failed) hero = f->image;
@@ -301,15 +310,35 @@ private:
         if (url.empty() || a <= 0.01f) return;
         const images::Image* img = images::get(url, 1280, 720);
         if (!img || !img->ready) return;
-        float fa = a * images::fade(img, 0.4f);
-        Rect r(W * 0.38f, 0, W * 0.62f, bottom);
-        float zoom = 1.0f + 0.04f * anim::smoothstep((float)(ui::time() - hero_t_) / 8.0f);
-        gfx::image_cover(img->tex, img->w, img->h, r.scaled(zoom), 0, Color(255, 255, 255, (uint8_t)(235 * fa)), 0.3f);
-        // Fade into the page on the left and bottom.
-        const Theme& t = theme();
-        gfx::fill_rect_hgrad(Rect(r.x - 2, 0, 360, bottom), t.bg_top, t.bg_top.with_a(0));
-        gfx::fill_rect_vgrad(Rect(r.x, bottom - 150, r.w, 152), t.bg_top.with_a(0), Color(12, 9, 16, 255));
-        gfx::fill_rect_vgrad(Rect(r.x, 0, r.w, 60), Color(12, 9, 16, 120), Color(12, 9, 16, 0));
+        const float fa = a * images::fade(img, 0.4f);
+        const Rect r(W * 0.38f, 0, W * 0.62f, bottom);
+        const float zoom = 1.0f + 0.04f * anim::smoothstep((float)(ui::time() - hero_t_) / 8.0f);
+        // Crop for the slow zoom inside fixed bounds. Expanding the rectangle leaves a strip of
+        // picture below its fade, especially after a preview has been focused for a while.
+        const float aspect = (float)img->w / img->h;
+        Rect uv(0, 0, 1, 1);
+        if (aspect > r.w / r.h) uv.w = (r.w / r.h) / aspect;
+        else uv.h = aspect / (r.w / r.h);
+        uv.w /= zoom;
+        uv.h /= zoom;
+        uv.x = (1 - uv.w) * 0.5f;
+        uv.y = (1 - uv.h) * 0.3f;
+
+        // Feather the picture itself into the live backdrop. The previous solid-color masks
+        // made a hard dark rectangle and were painted twice while two previews crossfaded.
+        const float xs[] = {r.x, r.x + std::min(360.0f, r.w), r.r()};
+        const float ys[] = {r.y, r.b() - std::min(150.0f, r.h), r.b()};
+        const float ax[] = {0, 1, 1}, ay[] = {1, 1, 0};
+        auto tint = [fa](float alpha) { return Color(255, 255, 255, (uint8_t)(235 * fa * alpha)); };
+        for (int y = 0; y < 2; ++y) {
+            for (int x = 0; x < 2; ++x) {
+                const Rect cell(xs[x], ys[y], xs[x + 1] - xs[x], ys[y + 1] - ys[y]);
+                const Rect sample(uv.x + (cell.x - r.x) / r.w * uv.w, uv.y + (cell.y - r.y) / r.h * uv.h,
+                                  cell.w / r.w * uv.w, cell.h / r.h * uv.h);
+                gfx::image_grad(img->tex, cell, tint(ax[x] * ay[y]), tint(ax[x + 1] * ay[y]),
+                                tint(ax[x] * ay[y + 1]), tint(ax[x + 1] * ay[y + 1]), sample);
+            }
+        }
     }
 
     const HomeItem* focused_item() {
@@ -401,25 +430,63 @@ private:
             });
     }
 
+    // A disc put in a USB DVD drive shows up here as a card of its own: a quick look every few seconds (every half minute while
+    // one is in, to notice it going), on a worker, not while something plays and never where the console can't look.
+    void poll_disc() {
+        if (disc_off_ || disc_asking_ || !usbdrive::supported() || store::kids_profile() || player::active()) return;
+        if (ui::time() - disc_polled_ < (disc_in_ ? 30.0 : 8.0)) return;
+        disc_polled_ = ui::time();
+        disc_asking_ = true;
+        disc_scope_.run<usbdrive::Peek>([] { return usbdrive::peek(); }, [this](usbdrive::Peek p) {
+            disc_asking_ = false;
+            if (!p.available) disc_off_ = true;
+            if (p.disc != disc_in_ || p.name != disc_name_) {
+                const bool arrived = p.disc && !disc_in_;
+                disc_in_ = p.disc;
+                disc_name_ = p.name;
+                dirty_ = true;
+                if (arrived) {  // it pops up: a word on the screen, the card is first, and the selector is on it
+                    ui::toast(util::fmt(tr("A disc is in the USB drive: %s"), disc_display_name(p.name).c_str()), ic::ALBUM);
+                    focus_row_ = focus_col_ = -1;
+                    ui::set_focus(ui::id(ui::id(ui::id(ui::id("home"), "Disc in your drive"), "items"), (int64_t)0));
+                }
+            }
+        });
+    }
+
     void build_rows() {
         // Only when something changed: favorites/resume lists come from the store.
         if (!dirty_) return;
         dirty_ = false;
         rows_.clear();
-#ifdef __WIIU__
-        Row games{N_("Recently played"), CARD_SQUARE, 186, {}, false};
-        for (const auto& played : app::section_visible(app::SEC_GAMES) ? game_library::recent() : std::vector<game_library::Recent>()) {
-            HomeItem item;
-            item.icon = ic::GAMEPAD;
-            item.service = "Games";
-            item.title = played.game.name;
-            item.subtitle = played.game.wii ? "Wii VC" : "Wii U";
-            item.image = played.game.icon;
-            item.hero = game_library::boot_tv_image(played.game);
-            item.open = [played] { game_library::launch(played.game, played.option); };
-            games.items.push_back(std::move(item));
+        if (disc_in_) {
+            Row disc{N_("Disc in your drive"), CARD_WIDE, 300, {}, false};
+            HomeItem h;
+            h.icon = ic::ALBUM;
+            h.service = tr("DVD");
+            h.title = disc_display_name(disc_name_).empty() ? std::string(tr("DVD")) : disc_display_name(disc_name_);
+            h.subtitle = tr("A disc is in the USB drive");
+            h.description = tr("Press A to look at it and play it.");
+            h.open = [] { app::push(make_usb_drive(true)); };
+            disc.items.push_back(std::move(h));
+            rows_.push_back(std::move(disc));
         }
-        if (!games.items.empty()) rows_.push_back(std::move(games));
+#ifdef __WIIU__
+        if (app::section_visible(app::SEC_GAMES)) {
+            Row games{N_("Recently played"), CARD_SQUARE, 186, {}, false};
+            for (const auto& played : game_library::recent()) {
+                HomeItem item;
+                item.icon = ic::GAMEPAD;
+                item.service = "Games";
+                item.title = played.game.name;
+                item.subtitle = played.game.wii ? "Wii VC" : "Wii U";
+                item.image = played.game.icon;
+                item.hero = game_library::boot_tv_image(played.game);
+                item.open = [played] { game_library::launch(played.game, played.option); };
+                games.items.push_back(std::move(item));
+            }
+            if (!games.items.empty()) rows_.push_back(std::move(games));
+        }
 #endif
         Row cont{N_("Continue watching"), CARD_WIDE, 300, {}, false};
         const bool jf_on = app::section_visible(app::SEC_JELLYFIN), nd_on = app::section_visible(app::SEC_NAVIDROME),
@@ -523,7 +590,10 @@ private:
     int focus_row_ = -1, focus_col_ = -1;
     std::string hero_url_, prev_hero_;
     double hero_t_ = -10, refreshed_ = 0;
-    tasks::Scope scope_;
+    tasks::Scope scope_, disc_scope_;
+    double disc_polled_ = -100;
+    bool disc_asking_ = false, disc_in_ = false, disc_off_ = false;
+    std::string disc_name_;
     Page page_;
 };
 

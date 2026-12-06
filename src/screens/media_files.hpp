@@ -32,6 +32,9 @@ struct Entry {
 
 Kind kind_of(const std::string& name);  // by extension
 std::string strip_ext(const std::string& name);
+// The name as shown on a card and in the player: no extension, and a downloaded "My_Holiday_Video_001_1080p.mp4" reads as
+// words. Display only; renaming, sidecar subtitles and resume points keep using the real file name.
+std::string display_name(const std::string& name);
 bool is_subtitle_file(const std::string& name);  // .srt .vtt .ass .ssa
 
 enum SortMode { SORT_NAME, SORT_NEWEST, SORT_SIZE };
@@ -68,6 +71,7 @@ struct FileOp {
     bool ok = false;
     std::string error;  // for a toast
     std::string path;   // what was renamed / made
+    std::vector<std::string> removed_files;  // a folder tree's files that were deleted (their resume points and stills go too)
 };
 // A video's subtitle files (e.subs) are renamed along with it, so they stay paired.
 FileOp rename_entry(const std::string& root, const Entry& e, const std::string& typed);
@@ -75,6 +79,21 @@ FileOp rename_entry(const std::string& root, const Entry& e, const std::string& 
 FileOp delete_file(const std::string& root, const Entry& e);
 // Only an empty folder (the junk computers leave, like .DS_Store, aside).
 FileOp delete_folder(const std::string& root, const std::string& dir);
+// What is in a folder, for asking before it is deleted. `ok` false: it can't be deleted whole (it has links, is far too big,
+// or is one of the top folders of CoffeeFlix's own, which are never deleted whole).
+struct FolderContents {
+    bool ok = false;
+    int files = 0, folders = 0;
+    uint64_t bytes = 0;
+};
+FolderContents folder_contents(const std::string& root, const std::string& dir);
+// A folder and everything in it. Never links, never a top folder of CoffeeFlix's, and nothing is deleted if the folder
+// holds something that isn't an ordinary file or folder.
+FileOp delete_folder_tree(const std::string& root, const std::string& dir);
 FileOp make_folder(const std::string& root, const std::string& parent, const std::string& typed);
+// Moves a file (with a video's subtitle files) or a folder into the folder `dest` on the same card: one rename, so it takes
+// no time however big it is. `dest` may be the root itself. Never a link, never a top folder of CoffeeFlix's, never a folder
+// into itself, and never over something with the same name. `r.path` is where it went.
+FileOp move_entry(const std::string& root, const Entry& e, const std::string& dest);
 
 }  // namespace screens::media

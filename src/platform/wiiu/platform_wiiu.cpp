@@ -1,4 +1,5 @@
 #include "platform/platform.hpp"
+#include "platform/usb_storage.hpp"
 
 #include <whb/proc.h>
 #include <proc_ui/procui.h>
@@ -11,6 +12,7 @@
 #include <coreinit/thread.h>
 #include <coreinit/time.h>
 #include <coreinit/userconfig.h>
+#include <gx2/event.h>
 #include <nn/ac.h>
 #include <nn/act.h>
 #include <nn/nets2/somemopt.h>
@@ -40,6 +42,7 @@
 #include "core/http.hpp"
 #include "core/i18n.hpp"
 #include "core/store.hpp"
+#include "core/trail.hpp"
 #include "core/util.hpp"
 #include "crash_wiiu.hpp"
 #include "logger/logger.hpp"
@@ -66,6 +69,7 @@ struct PowerRequests {
     std::condition_variable cv;
     Awake wanted = AWAKE_NONE;
     bool quit = false;
+    std::atomic<bool> finished{false};
     std::thread thread;
 };
 PowerRequests* g_power = nullptr;  // never destroyed: the thread may still be waiting on it as the process ends
@@ -91,12 +95,17 @@ int g_pool_bytes = 0;
 // thread of its own asks, every two seconds, and everything else reads what it found.
 std::atomic<uint32_t> g_ip_now{0};
 std::atomic<bool> g_net_stop{false}, g_net_done{true};
+// The app is out of the front (HOME) or closing: no thread of ours asks the system for anything (network settings, GPU) until it is back.
+std::atomic<bool> g_away{false};
+std::atomic<bool> g_gpu_probe_ok{true};
 
 void net_watch() {
     while (!g_net_stop) {
-        uint32_t ip = 0;
-        if (!nn::ac::GetAssignedAddress(&ip)) ip = 0;
-        g_ip_now = ip;
+        if (!g_away) {  // the network is the system's while the app is not in front
+            uint32_t ip = 0;
+            if (!nn::ac::GetAssignedAddress(&ip)) ip = 0;
+            g_ip_now = ip;
+        }
         for (int i = 0; i < 20 && !g_net_stop; i++) std::this_thread::sleep_for(std::chrono::milliseconds(100));
     }
     g_net_done = true;
@@ -163,7 +172,10 @@ void power_thread() {
         lock.unlock();
         if (to != applied) set_energy_saver(applied, to);
         applied = to;
-        if (last) return;
+        if (last) {
+            p.finished = true;
+            return;
+        }
         lock.lock();
     }
 }
@@ -307,6 +319,9 @@ Lifecycle g_lifecycle;
 // The callback itself still must not touch SDL.
 constexpr uint32_t RELEASE_BEFORE_SDL = 2000;
 uint32_t proc_release(void*) {
+    g_gpu_probe_ok = false;  // before anything else: the black box's thread must not ask the GPU from here on
+    g_away = true;
+    trail::step("HOME: release callback");
     crash::background(true);
     crash::phase("HOME: in our release callback");
     log_message(LOG_OK, "Platform", "HOME pressed: giving up the foreground");
@@ -314,6 +329,7 @@ uint32_t proc_release(void*) {
     pad_screen_for_system("HOME");
     if (g_lifecycle.leaving_foreground) g_lifecycle.leaving_foreground();
     log_message(LOG_OK, "Platform", "HOME: our release callback is done");
+    trail::step("HOME: our release callback done");
     crash::phase("HOME: after our release callback, in the others' or the system's");
     return 0;
 }
@@ -342,6 +358,9 @@ uint32_t proc_release_probe_low(void*) {
 }
 
 uint32_t proc_acquire(void*) {
+    trail::step("back in the foreground");
+    g_away = false;
+    g_gpu_probe_ok = true;
     crash::background(false);
     http::set_paused(false);  // never left stopped if the system's "network may be used" did not come
     log_message(LOG_OK, "Platform", "Back in the foreground");
@@ -352,6 +371,9 @@ uint32_t proc_acquire(void*) {
 }
 
 uint32_t proc_exit(void*) {
+    g_gpu_probe_ok = false;
+    g_away = true;
+    trail::step("the system asks the app to close");
     log_message(LOG_OK, "Platform", "The system asks the app to close");
     pad_screen_for_system("closing");
     g_pad_wanted = PadOutputs();
@@ -395,17 +417,45 @@ void register_lifecycle_callbacks() {
 
 }  // namespace
 
+// Connecting to the network, and the memory for its sockets, from a thread of their own: nn::ac::Connect() answers when
+// the connection is up or has failed, which with a router that is off, a wrong password or a slow wake-up can take
+// half a minute or more, and the app sat in the Wii U Menu's loading screen the whole time (before ProcUI, so even HOME
+// did nothing). The app starts when it is done or after a few seconds, and goes on without the network if it isn't.
+std::atomic<bool> g_connect_done{false};
+nn::ac::ConfigIdNum g_config_id;
+
+void connect_thread() {
+    set_thread_name("network connect");
+    trail::step("network: connecting");
+    g_ac_ok = nn::ac::Connect(g_config_id);
+    trail::step("network: %s", g_ac_ok ? "connected" : "not connected");
+    donate_socket_pool();
+    trail::step("network: socket memory done");
+    g_connect_done = true;
+}
+
+constexpr int CONNECT_WAIT_MS = 4000;
+
+void detect_emulator();  // below, with Aroma's loader
+
 bool init() {
+    trail::step("platform: start");
     g_main_priority = OSGetThreadPriority(OSGetCurrentThread());
     log_message(LOG_OK, "Platform", "Main thread: priority %d on core %u", g_main_priority, OSGetCoreId());
-    nn::ac::ConfigIdNum config_id;
-    nn::ac::Initialize();
-    nn::ac::GetStartupId(&config_id);
-    g_ac_ok = nn::ac::Connect(config_id);
-    donate_socket_pool();
-    ff_tcp_socket_setup = tune_socket;  // FFmpeg's own connections (Twitch, radio) too
+    // The system's process loop first: HOME works from the first moment, whatever the rest waits for.
     WHBProcInit();
     register_lifecycle_callbacks();
+    trail::step("process loop started");
+    detect_emulator();
+    nn::ac::Initialize();
+    nn::ac::GetStartupId(&g_config_id);
+    ff_tcp_socket_setup = tune_socket;  // FFmpeg's own connections (Twitch, radio) too
+    std::thread(connect_thread).detach();
+    for (int i = 0; i < CONNECT_WAIT_MS / 10 && !g_connect_done; i++) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    if (!g_connect_done) {
+        log_message(LOG_WARNING, "Platform", "The network did not answer in %d s: starting without it, it goes on trying", CONNECT_WAIT_MS / 1000);
+        trail::step("network: still connecting, starting without it");
+    }
     // Newer wut marks this deprecated ("no need to call"); it is kept for the older system software and wut the app is built with.
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wdeprecated-declarations"
@@ -424,7 +474,7 @@ bool init() {
     }
     KPADInit();
     WPADEnableURCC(true);  // Pro Controller support
-    if (nn::ac::GetAssignedAddress(&g_ip)) {
+    if (g_connect_done && nn::ac::GetAssignedAddress(&g_ip)) {
         log_message(LOG_OK, "Platform", "IP %u.%u.%u.%u", g_ip >> 24, (g_ip >> 16) & 255, (g_ip >> 8) & 255, g_ip & 255);
     } else {
         log_message(LOG_WARNING, "Platform", "No network address");
@@ -435,7 +485,7 @@ bool init() {
     for (auto& b : g_rumble_pattern) b = 0xFF;
     IMIsDimEnabled(&g_dim_was_on);
     IMIsAPDEnabled(&g_apd_was_on);
-    util::make_dirs(data_dir());
+    trail::step("platform ready");
     return true;
 }
 
@@ -445,14 +495,23 @@ void post_video_init(SDL_Window*, SDL_Renderer*) {
 }
 
 void shutdown() {
+    trail::step("platform: shutting down");
     if (g_power && g_power->thread.joinable()) {  // waits for the console's own settings to be back
         {
             std::lock_guard<std::mutex> lock(g_power->m);
             g_power->quit = true;
         }
         g_power->cv.notify_one();
-        g_power->thread.join();
+        // Not for ever: a call to the power manager that does not come back would hold the whole closing.
+        for (int i = 0; i < 300 && !g_power->finished; i++) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        if (g_power->finished) {
+            g_power->thread.join();
+        } else {
+            log_message(LOG_WARNING, "Platform", "The power manager did not answer in 3 s: closing without waiting for it");
+            g_power->thread.detach();
+        }
     }
+    trail::step("platform: power settings done");
     VPADStopMotor(VPAD_CHAN_0);
     pad_screen_for_system("quitting");
     g_pad_wanted = PadOutputs();
@@ -462,7 +521,13 @@ void shutdown() {
     // waited for long (a call to a wedged network core could take a while): by then it is told to stop.
     g_net_stop = true;
     for (int i = 0; i < 30 && !g_net_done; i++) std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    nn::ac::Finalize();
+    trail::step("platform: network settings");
+    // Not while the connection is still being made, nor while the address watcher is inside nn::ac (it gave up waiting above: that call took
+    // seconds when the network core was busy, as it is after HOME): Finalize under a thread that is inside it is a crash, and the process ends
+    // right after anyway.
+    if (g_connect_done && g_net_done) nn::ac::Finalize();
+    else log_message(LOG_WARNING, "Platform", "nn::ac::Finalize skipped: a thread is still inside the network settings");
+    trail::step("platform: done");
 }
 
 bool running() {
@@ -472,7 +537,26 @@ bool running() {
     crash::phase("running a frame");
     return going;
 }
-void exit_to_menu() { SYSLaunchMenu(); }
+void exit_to_menu() {
+    // Only asks. The system answers with the same callbacks as for HOME (release, then exit), which give the USB drives back and
+    // close the player where it is safe, and then the app closes by itself and installs a downloaded update on the way out.
+    // This used to close the USB drives first, here, in the middle of a frame, with a 10 s watchdog armed: on the console that
+    // took the whole 10 s ("Install and close" froze, then the watchdog ended the app before the update was in place, three
+    // times in a row on 2026-11-16), so nothing is done here but the request, and how long it takes is logged.
+    // From a thread of its own: SYSLaunchMenu() does not return until the app has given up the foreground, which only the main
+    // loop can do (it answers the system's release message from inside its frame loop). Called from the frame, as this was on
+    // 2026-11-16, it waited for the main loop and the main loop waited for it: the screen froze for good (28 s and counting in
+    // the log, no "took the request" line) and the update never went in.
+    static std::atomic<bool> asked{false};
+    if (asked.exchange(true)) return;
+    log_message(LOG_OK, "Platform", "Asking the system for the Wii U Menu");
+    std::thread([] {
+        set_thread_name("launch menu");
+        const double began = util::now_seconds();
+        SYSLaunchMenu();
+        log_message(LOG_OK, "Platform", "The system took the request in %.0f ms", (util::now_seconds() - began) * 1000);
+    }).detach();
+}
 
 void set_lifecycle(const Lifecycle& handlers) { g_lifecycle = handlers; }
 void install_crash_reporter() { crash::install(); }
@@ -523,6 +607,15 @@ const RpxLoader& rpx_loader() {
 
 }  // namespace
 
+// An emulator (Cemu) has no USB drives, and crashes on the request that reads one: not tried there (COFFEEFLIX_USB=1 in dev-env.txt
+// forces it). It is taken for one when a .wuhb bundle runs with no Aroma loader behind it.
+void detect_emulator() {
+    if (content_dir() == "/vol/content" && rpx_loader().version == 0 && !getenv("COFFEEFLIX_USB")) {
+        usbstorage::raw_disabled() = true;
+        log_message(LOG_WARNING, "USB", "No Aroma loader behind this bundle (an emulator?): raw USB devices are not tried");
+    }
+}
+
 std::string app_bundle() {
     const RpxLoader& l = rpx_loader();
     char buf[256] = {};
@@ -559,6 +652,7 @@ bool g_kpad_ok[4] = {};
 
 // Set by poll(): whose hand was last on a button or a stick, the GamePad's or another controller's.
 bool g_last_input_pad = true;
+bool g_last_input_wiimote = false;
 
 void poll(RawInput& raw) {
     raw = RawInput();
@@ -612,6 +706,7 @@ void poll(RawInput& raw) {
 
     const uint32_t held_on_pad = raw.held;
     const bool pad_used = raw.held != 0 || raw.touch || std::fabs(raw.lx) > 0.4f || std::fabs(raw.ly) > 0.4f;
+    bool wiimote_active = false;
     for (int ch = 0; ch < 4; ch++) {
         KPADStatus fresh_k{};
         KPADError kerr;
@@ -624,6 +719,7 @@ void poll(RawInput& raw) {
         }
         if (!g_kpad_ok[ch]) continue;
         const KPADStatus& k = g_kpad[ch];
+        const uint32_t held_before_channel = raw.held;
         switch (k.extensionType) {
             case WPAD_EXT_PRO_CONTROLLER:
                 raw.held |= map_pro(k.pro.hold);
@@ -645,6 +741,9 @@ void poll(RawInput& raw) {
                 raw.held |= map_wiimote(k.hold);
                 break;
         }
+        if (k.extensionType != WPAD_EXT_PRO_CONTROLLER && k.extensionType != WPAD_EXT_CLASSIC &&
+            k.extensionType != WPAD_EXT_MPLUS_CLASSIC && ((raw.held & ~held_before_channel) != 0 || k.posValid > 0))
+            wiimote_active = true;
         if (k.posValid > 0 && !raw.pointer) {
             raw.pointer = true;
             raw.px = (k.pos.x + 1.0f) * 0.5f * 1280.0f;
@@ -655,8 +754,8 @@ void poll(RawInput& raw) {
     {
         const bool other_used = (raw.held & ~held_on_pad) != 0 ||
                                 (!pad_used && (std::fabs(raw.lx) > 0.4f || std::fabs(raw.ly) > 0.4f || raw.pointer));
-        if (pad_used) g_last_input_pad = true;
-        else if (other_used) g_last_input_pad = false;
+        if (pad_used) { g_last_input_pad = true; g_last_input_wiimote = false; }
+        else if (other_used) { g_last_input_pad = false; g_last_input_wiimote = wiimote_active; }
     }
 
     // Pumping SDL also runs the swkbd state machine (text arrives as events).
@@ -672,6 +771,7 @@ void poll(RawInput& raw) {
 const char* name() { return "Wii U"; }
 bool is_wiiu() { return true; }
 bool last_input_was_pad() { return g_last_input_pad; }
+bool last_input_was_wiimote() { return g_last_input_wiimote; }
 bool is_android() { return false; }
 bool is_phone() { return false; }
 bool back_exits_app() { return false; }
@@ -821,6 +921,7 @@ void set_pad_outputs(const PadOutputs& o) {
 }
 
 void set_pad_texture(SDL_Texture* texture) { SDL_WiiUSetGamePadTexture(texture); }
+void set_pad_keyboard(bool on) { SDL_WiiUSetSWKBDOnGamePadPicture(on ? SDL_TRUE : SDL_FALSE); }
 void draw_pad_preview(SDL_Renderer*) {}
 
 PadStatus pad_status() {
@@ -892,6 +993,19 @@ uint64_t thread_cpu_ns(void* thread) {
     if (!thread) return 0;
     const OSContext& c = ((OSThread*)thread)->context;
     return OSTicksToNanoseconds(c.coretime[0] + c.coretime[1] + c.coretime[2]);
+}
+
+void allow_gpu_probe(bool allowed) { g_gpu_probe_ok = allowed; }
+
+size_t describe_gpu(char* out, size_t size) {
+    if (!g_gpu_probe_ok) {  // HOME or closing: GX2 is not for threads of ours then, and after GX2Shutdown not for anybody
+        const int n = std::snprintf(out, size, "  gpu: not asked while the app is away or closing\n");
+        return n > 0 ? std::min((size_t)n, size - 1) : 0;
+    }
+    const OSTime submitted = GX2GetLastSubmittedTimeStamp(), retired = GX2GetRetiredTimeStamp();
+    const int n = std::snprintf(out, size, "  gpu: submitted %lu, retired %lu, behind %lu\n", (unsigned long)(submitted & 0xffffffffu),
+                                (unsigned long)(retired & 0xffffffffu), (unsigned long)((submitted - retired) & 0xffffffffu));
+    return n > 0 ? std::min((size_t)n, size - 1) : 0;
 }
 
 std::string thread_clock_debug(void* thread) {
