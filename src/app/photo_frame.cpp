@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <deque>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -32,7 +33,6 @@ using ui::Rect;
 using namespace screens::media;
 
 constexpr float CROSSFADE = 1.8f;
-constexpr size_t RECENT = 40;
 
 struct Slide {
     std::string path;
@@ -42,16 +42,29 @@ struct Slide {
     float last_scale = 1, last_dx = 0, last_dy = 0;
 };
 
+// What the frame has to do with the card: nothing, once it is under way. A set of RING pictures is picked (the card walked once) and
+// loaded one at a time, each while the one before it is on the screen and never at the moment of a change; after that the same
+// pictures go round for as long as the screensaver is up, all in memory, with no card, no decoding and no new textures at all: only
+// the drawing of ones that are there. One of them is swapped for a new one every REFRESH seconds so it does not stay the same for
+// ever. (Three times the whole console stopped within seconds of a change of picture, in the second or so when the next one was being
+// read from the card and drawn for the first time; the card read, the decoding and the creation of textures were all done at that
+// moment, each time.)
+constexpr size_t RING = 12;
+constexpr double LOAD_AFTER = 4.0;     // seconds into a picture before the next is asked for
+constexpr double REFRESH = 420.0;      // seconds between swapping one picture of the ring for a new one
+constexpr double LIST_SECONDS = 12.0;  // the most the walking takes
+
 struct State {
     bool on = false;
     Slide cur, prev;
-    std::string next;              // picked, being loaded
-    bool asking = false;           // a pick is on its way
-    bool none = false;             // looked, found nothing
-    double retry_at = 0;           // when to look again after finding nothing
-    std::deque<std::string> recent;
+    std::vector<std::string> ring;     // the pictures that go round
+    size_t at = 0;                     // the one on the screen
+    size_t prev_slot = 0;              // where the one that left was
+    bool asking = false;               // a pick is on its way
+    bool none = false;                 // looked, found nothing
+    double retry_at = 0;               // when to look again after finding nothing
+    double next_refresh = 0;
     float clock_t = 0;
-    std::string generation;        // told apart from an old run's reply
     uint64_t epoch = 1;
     int shown = 0;
 };
@@ -59,9 +72,8 @@ State st;
 
 std::string photos_folder() { return util::join_path(platform::media_root(), "Photos"); }
 
-void ask() {
-    if (st.asking) return;
-    st.asking = true;
+// Walks the card for `count` pictures not in `avoid`; the answer comes back to `done` on the main thread (empty: nothing found).
+void pick_pictures(size_t count, std::vector<std::string> avoid, std::function<void(std::vector<std::string>)> done) {
     SurpriseOptions o;
     const bool card = source() == FROM_CARD;
     o.roots.push_back(photos_folder());
@@ -72,27 +84,62 @@ void ask() {
         for (int i = 0; i < n; i++)
             if (vols[i].path != platform::media_root()) o.roots.push_back(vols[i].path);
     }
-    o.skip_top = {"wiiu", "System Volume Information", "$RECYCLE.BIN"};
+    o.skip_top = default_skip_top();
     o.scope = SURPRISE_PHOTOS;
     o.seconds = 2.5;
     o.seed = (uint64_t)(util::now_seconds() * 1e6) ^ (st.epoch * 0x9E3779B97F4A7C15ull);
-    o.avoid.assign(st.recent.begin(), st.recent.end());
+    o.avoid = std::move(avoid);
     const uint64_t epoch = st.epoch;
-    tasks::submit(tasks::API, [o, epoch] {
-        const Surprise p = pick_surprise(o);
-        return [p, epoch] {
-            if (epoch != st.epoch) return;  // from before the frame was last stopped
-            st.asking = false;
-            if (!p.ok) {
-                st.none = true;
-                st.retry_at = util::now_seconds() + 60;
-                return;
+    tasks::submit(tasks::API, [o, epoch, count, done]() mutable {
+        std::vector<std::string> found;
+        const double began = util::now_seconds();
+        int repeats = 0;
+        while (found.size() < count && util::now_seconds() - began < LIST_SECONDS && repeats < 3) {
+            const Surprise p = pick_surprise(o);
+            if (!p.ok) break;   // nothing (more) to be found
+            if (std::find(found.begin(), found.end(), p.path) != found.end()) {   // all there is, with few pictures
+                repeats++;
+                continue;
             }
-            st.none = false;
-            st.next = p.path;
-            st.recent.push_back(p.path);
-            if (st.recent.size() > RECENT) st.recent.pop_front();
+            found.push_back(p.path);
+            o.avoid.push_back(p.path);
+            o.seed = o.seed * 6364136223846793005ull + 1442695040888963407ull;
+        }
+        return [found, epoch, done] {
+            if (epoch != st.epoch) return;  // from before the frame was last stopped
+            done(found);
         };
+    });
+}
+
+void ask_ring() {
+    if (st.asking) return;
+    st.asking = true;
+    pick_pictures(RING, {}, [](std::vector<std::string> found) {
+        st.asking = false;
+        if (found.empty()) {
+            st.none = true;
+            st.retry_at = util::now_seconds() + 60;
+            return;
+        }
+        st.none = false;
+        st.ring = std::move(found);
+        st.at = 0;
+        st.next_refresh = util::now_seconds() + REFRESH;
+    });
+}
+
+// One picture of the ring swapped for another (the one that has just gone off the screen).
+void refresh_slot(size_t slot) {
+    if (st.asking || slot >= st.ring.size()) return;
+    st.asking = true;
+    const std::string old = st.ring[slot];
+    pick_pictures(1, st.ring, [slot, old](std::vector<std::string> found) {
+        st.asking = false;
+        st.next_refresh = util::now_seconds() + REFRESH;
+        if (found.empty() || slot >= st.ring.size() || st.ring[slot] != old || old == st.cur.path || old == st.prev.path) return;
+        images::release(old);
+        st.ring[slot] = found[0];
     });
 }
 
@@ -123,9 +170,28 @@ void draw_photo(Slide& slide, float duration, float alpha, bool still) {
     v = photo_motion::clamp(v, aspect, ui::W / ui::H);
     const photo_motion::Transform t = photo_motion::transform(v, dw, dh);
     if (blur && blur->ready) {
+        // The blur shows only where the picture does not (the bars at its sides or top and bottom): it is drawn there alone, not under the
+        // whole picture too (a full screen of pixels written for nothing, sixty times a second for hours).
         const float z = 1.3f;
-        gfx::image_cover(blur->tex, blur->w, blur->h, Rect(-ui::W * (z - 1) * 0.5f, -ui::H * (z - 1) * 0.5f, ui::W * z, ui::H * z), 0,
-                         Color(255, 255, 255, (uint8_t)(150 * alpha)));
+        const Rect all(-ui::W * (z - 1) * 0.5f, -ui::H * (z - 1) * 0.5f, ui::W * z, ui::H * z);
+        const Color tint(255, 255, 255, (uint8_t)(150 * alpha));
+        const float pw = dw * t.scale, ph = dh * t.scale;
+        const float px = (ui::W - pw) * 0.5f + t.dx, py = (ui::H - ph) * 0.5f + t.dy;
+        const float over = 2;   // under the picture's edge, so no hairline shows between
+        Rect bars[4];
+        int n = 0;
+        if (px + over > 0) bars[n++] = Rect(0, 0, px + over, ui::H);
+        if (px + pw - over < ui::W) bars[n++] = Rect(px + pw - over, 0, ui::W - (px + pw - over), ui::H);
+        const float x0 = std::max(0.0f, px + over), x1 = std::min((float)ui::W, px + pw - over);
+        if (x1 > x0) {
+            if (py + over > 0) bars[n++] = Rect(x0, 0, x1 - x0, py + over);
+            if (py + ph - over < ui::H) bars[n++] = Rect(x0, py + ph - over, x1 - x0, ui::H - (py + ph - over));
+        }
+        for (int i = 0; i < n; i++) {
+            gfx::push_clip(bars[i]);
+            gfx::image_cover(blur->tex, blur->w, blur->h, all, 0, tint);
+            gfx::pop_clip();
+        }
     }
     gfx::push_alpha(alpha);
     gfx::push_transform(t.scale, ui::W * 0.5f, ui::H * 0.5f, t.dx, t.dy);
@@ -159,7 +225,8 @@ void begin() {
     st.epoch++;
     st.cur = Slide();
     st.prev = Slide();
-    st.next.clear();
+    st.ring.clear();
+    st.at = 0;
     st.asking = false;
     st.none = false;
     st.retry_at = 0;
@@ -168,16 +235,16 @@ void begin() {
 }
 
 void end() {
-    images::release(st.cur.path);
-    images::release(st.prev.path);
-    images::release(st.next);
+    for (const std::string& p : st.ring) images::release(p);
+    st.ring.clear();
     st.on = false;
     st.epoch++;
     st.asking = false;
-    st.next.clear();
     st.cur = Slide();
     st.prev = Slide();
 }
+
+bool needs_fast_frames() { return st.on && (st.ring.empty() || st.cur.path.empty() || !st.prev.path.empty()); }
 
 bool draw(float seconds, float dt) {
     (void)seconds;
@@ -186,50 +253,58 @@ bool draw(float seconds, float dt) {
     const float duration = (float)seconds_per_photo();
     const double now = util::now_seconds();
 
-    if (st.cur.path.empty() && st.next.empty() && !st.asking && (!st.none || now >= st.retry_at)) ask();
-    if (st.cur.path.empty()) {
-        if (!st.next.empty()) {  // the first picture: shown when it has loaded
-            const images::Image* img = load(st.next);
-            if (img && img->ready) {
-                st.cur.path = st.next;
-                st.cur.age = 0;
-                st.next.clear();
-                st.shown++;
-                log_message(LOG_DEBUG, "PhotoFrame", "Picture %d: %s (%dx%d shown); pictures held %zu KB", st.shown,
-                            util::file_name(st.cur.path).c_str(), img->w, img->h, images::bytes_used() / 1024);
-                ask();
-            }
+    if (st.ring.empty()) {
+        if (!st.asking && (!st.none || now >= st.retry_at)) ask_ring();
+        return !st.none;  // still looking (the dark shows); nothing found: the clock instead
+    }
+    if (st.at >= st.ring.size()) st.at = 0;
+    if (st.cur.path.empty()) {  // the first picture: shown when it has loaded
+        const std::string& first = st.ring[st.at];
+        const images::Image* img = load(first);
+        images::get(first, 0, 0, images::BLUR);
+        if (img && img->failed) {
+            st.ring.erase(st.ring.begin() + st.at);
+            return true;
         }
-        if (st.cur.path.empty()) return !st.none;  // still looking (the dark shows); nothing found: the clock instead
+        if (!img || !img->ready) return true;
+        st.cur.path = first;
+        st.cur.age = 0;
+        st.shown++;
+        log_message(LOG_DEBUG, "PhotoFrame", "Picture %d: %s (%dx%d shown); pictures held %zu KB", st.shown, util::file_name(first).c_str(),
+                    img->w, img->h, images::bytes_used() / 1024);
     }
 
     st.cur.age += dt;
     if (!st.prev.path.empty()) {
         st.prev.age += dt;
-        if (st.prev.age > CROSSFADE + 0.1f) {  // gone for good: its pictures need not be kept (the cache would only grow)
-            if (st.prev.path != st.cur.path) images::release(st.prev.path);
-            st.prev = Slide();
-        }
+        if (st.prev.age > CROSSFADE + 0.1f) st.prev = Slide();   // its pictures stay in the ring
     }
-    // The next picture, once the time is up and it has loaded.
-    if (st.cur.age >= duration && !st.next.empty()) {
-        const images::Image* img = load(st.next);
-        if (img && img->ready) {
-            st.prev = st.cur;
-            st.cur.path = st.next;
-            st.cur.age = 0;
-            st.next.clear();
-            st.shown++;
-            log_message(LOG_DEBUG, "PhotoFrame", "Picture %d: %s (%dx%d shown); pictures held %zu KB", st.shown,
-                        util::file_name(st.cur.path).c_str(), img->w, img->h, images::bytes_used() / 1024);
-            ask();
-        } else if (img && img->failed) {  // a picture that would not load: another
-            st.next.clear();
-            ask();
+    // The next of the ring: asked for a few seconds into this one (never at the change), shown when the time is up and it is there.
+    if (st.ring.size() > 1) {
+        const size_t n = (st.at + 1) % st.ring.size();
+        const std::string next = st.ring[n];
+        if (st.cur.age >= LOAD_AFTER || (st.cur.age >= duration)) {
+            const images::Image* img = load(next);
+            images::get(next, 0, 0, images::BLUR);
+            if (img && img->failed) {  // a picture that would not load: out of the ring
+                st.ring.erase(st.ring.begin() + n);
+                if (n < st.at) st.at--;
+            } else if (st.cur.age >= duration && img && img->ready) {
+                st.prev = st.cur;
+                st.prev_slot = st.at;
+                st.cur.path = next;
+                st.cur.age = 0;
+                st.at = n;
+                st.shown++;
+                // The first round of the ring and then now and then: a line each time would be a write to the card at the very moment of the change.
+                if (st.shown <= (int)RING || st.shown % 25 == 0)
+                    log_message(LOG_DEBUG, "PhotoFrame", "Picture %d: %s (%dx%d shown); pictures held %zu KB", st.shown,
+                                util::file_name(next).c_str(), img->w, img->h, images::bytes_used() / 1024);
+            }
         }
+        // Every so often one of the ring is swapped for a new one, a while after a change.
+        if (now >= st.next_refresh && st.cur.age > 6.0f && st.prev.path.empty() && st.ring.size() >= RING) refresh_slot(st.prev_slot);
     }
-    if (!st.next.empty()) load(st.next);  // loading ahead
-    if (st.next.empty() && !st.asking && (!st.none || now >= st.retry_at)) ask();
 
     const float fade_in = std::min(1.0f, st.cur.age / CROSSFADE);
     const float in = fade_in * fade_in * (3 - 2 * fade_in);

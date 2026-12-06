@@ -78,6 +78,9 @@ bool is_wiiu();
 // Whether the last thing pressed or touched was on the GamePad (as against a Pro Controller, a Classic or a Wii Remote).
 // The GamePad has the system keyboard drawn on it, so with another controller in hand the app's own keyboard is used.
 bool last_input_was_pad();
+// Whether the last thing pressed or pointed was a Wii Remote (with or without a Nunchuk): no shoulder buttons or sticks, but
+// 1, 2, -, + and the IR pointer. The keyboard's hints name those buttons for it. COFFEEFLIX_WIIMOTE=1 pretends on a desktop.
+bool last_input_was_wiimote();
 // Android TV (Fire TV): decodes video with the system's MediaCodec, with software decoding as the fallback.
 bool is_android();
 // An Android phone or tablet (touch, no remote): the button hints that name a controller's buttons aren't shown.
@@ -125,6 +128,10 @@ void detach_video_frames(AVCodecContext* ctx);
 // take it: upload the frame then. On a successful replacement, SDL has waited for GPU
 // reads of the previous binding to complete; texture destruction also waits.
 bool show_video_frame(SDL_Texture* tex, const AVFrame* f);
+// Main-thread texture configuration for color matrices missing from standard SDL
+// (notably full-range BT.709). Capability is immutable and safe to ask on workers.
+bool has_video_yuv_matrix();
+bool set_video_yuv_matrix(SDL_Texture* tex, const float* matrix16);
 // Before the CPU reads such a frame: it may still have what the memory held before cached.
 void video_frame_cpu_read(const AVFrame* f);
 
@@ -147,6 +154,12 @@ void pin_to_core2();
 // Wii U, developer log: the scheduler's raw counters for a thread and the clocks, to check what
 // thread_cpu_ns reads against. Empty elsewhere.
 std::string thread_clock_debug(void* thread);
+// Wii U: what the GPU has been given and has finished ("gpu: submitted N, retired M"), for the black box: a GPU that stops finishing
+// work shows as a gap that grows. Writes into `out` without allocating and may be asked from any thread; empty elsewhere.
+size_t describe_gpu(char* out, size_t size);
+// Wii U: whether describe_gpu may ask the GPU at all. Not while the app is in the background or closing (no thread may use GX2 then,
+// and not after GX2Shutdown): the release callback and the start of closing turn it off, coming back to the front turns it on.
+void allow_gpu_probe(bool allowed);
 std::string clock_debug();
 // For the black box, from any thread, without allocating or waiting: where a thread is as far as
 // the system tells, written into `out` (`capacity` bytes): its state (R running, r ready, W waiting,
@@ -202,6 +215,9 @@ PadStatus pad_status();
 // window's again). The TV keeps the window's. Wii U only: the desktop preview shows it as a small
 // picture in a corner (draw_pad_preview), for trying the remote view without a console.
 void set_pad_texture(SDL_Texture* texture);
+// While the GamePad shows that texture: the system keyboard is drawn over it on the GamePad only, and the TV keeps
+// the window's picture (a video playing on), instead of both screens switching to the keyboard.
+void set_pad_keyboard(bool on);
 void draw_pad_preview(SDL_Renderer* renderer);
 
 // Stops the system from dimming the screen or powering off while media plays.

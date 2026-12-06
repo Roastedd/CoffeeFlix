@@ -55,17 +55,19 @@ const char* const USER_SETTINGS[] = {"jf_server",        "jf_server_name",  "jf_
                                      "jf_token",         "jf_device_id",    "yt_account_token", "yt_account_name",
                                      "yt_account_photo", "yt_history_sync", "yt_ratings",
                                      "nd_server",        "nd_server_name",  "nd_user",          "nd_token",
-                                     "nd_salt",          "nd_bitrate",
+                                     "nd_salt",          "nd_bitrate", "twitch_account_session",
                                      "sp_user",          "sp_auth",         "sp_auth_type",     "sp_device_id",
+                                     "twitch_chat_size", "twitch_chat_mentions",
 };
-const char* const USER_FAVORITES[] = {"yt_account_channel",
+const char* const USER_FAVORITES[] = {"yt_account_channel", "twitch_chat_emote_favorites", "twitch_chat_emote_recent",
 };
 std::string g_user;       // empty: one set for everyone
 std::string g_wiiu_user;  // the console user, whose sign-ins the main profile keeps
 std::string g_profile = "main";
+uint64_t g_context_revision = 0;
 bool g_own = false;       // a profile besides the main one: it keeps its own favorites, resume points, searches
 const char* const OWN_SETTINGS[] = {"yt_brain",  // the recommendations, kept with the profile's own
-                                    "startup_page", "last_section", "hidden_sections",
+                                    "startup_page", "last_section", "hidden_sections", "twitch_chat_size", "twitch_chat_mentions",
                                     "greeting_style", "greeting_last", "last_seen_day",
                                     "surprise_recent", "surprise_scope", "stats_data", "stats_on",
                                     "birthday", "birthday_style", "birthday_every", "birthday_last",
@@ -96,7 +98,7 @@ json_t* data_section(const char* name) { return g_own ? user_section(name) : sec
 // each, the service's keys of the lists above (its prefix). Most recently used first.
 const char* account_prefix(const char* service) {
     return strcmp(service, "youtube") == 0 ? "yt_" : strcmp(service, "jellyfin") == 0 ? "jf_" :
-           strcmp(service, "navidrome") == 0 ? "nd_" : nullptr;
+           strcmp(service, "navidrome") == 0 ? "nd_" : strcmp(service, "twitch") == 0 ? "twitch_account_" : nullptr;
 }
 json_t* saved_list(const char* service) {
     return array_in(g_user.empty() ? section("accounts") : user_section("accounts"), service);
@@ -146,18 +148,23 @@ json_t* snapshot(uint64_t& number) {
     return copy;
 }
 
-void write_json(const std::string& path, const std::string& data, uint64_t number) {
+bool write_json(const std::string& path, const std::string& data, uint64_t number) {
     std::lock_guard<std::mutex> lk(g_file_m);
-    if (number <= g_written) return;
+    if (number <= g_written) return true;
     util::make_dirs(util::parent_dir(path));
-    if (!util::write_file_atomic(path, data)) log_message(LOG_ERROR, "Store", "Failed to write %s", path.c_str());
+    if (!util::write_file_atomic(path, data)) {
+        log_message(LOG_ERROR, "Store", "Failed to write %s", path.c_str());
+        return false;
+    }
     g_written = number;
+    return true;
 }
 
 }  // namespace
 
 void load(const std::string& path) {
     std::lock_guard<std::recursive_mutex> lk(g_m);
+    ++g_context_revision;
     g_path = path;
     // The .tmp is the only copy after a save was cut off between removing the old file and moving
     // the new one in (util::write_file_atomic).
@@ -181,7 +188,7 @@ void load(const std::string& path) {
     json_object_set_new(g_root, "version", json_integer(2));
 }
 
-void save_now() {
+bool save_now_checked() {
     json_t* copy = nullptr;
     std::string path;
     uint64_t number = 0;
@@ -190,14 +197,21 @@ void save_now() {
         copy = snapshot(number);
         path = g_path;
     }
-    if (!copy) return;
+    if (!copy) return false;
     char* text = json_dumps(copy, JSON_INDENT(1));
     json_decref(copy);
-    if (!text) return;
+    if (!text) return false;
     std::string data = text;
     free(text);
-    write_json(path, data, number);
+    const bool ok = write_json(path, data, number);
+    if (!ok) {
+        std::lock_guard<std::recursive_mutex> lk(g_m);
+        mark_dirty();
+    }
+    return ok;
 }
+
+void save_now() { (void)save_now_checked(); }
 
 void tick() {
     // Without waiting: the lock is busy while a save dumps everything.
@@ -213,6 +227,7 @@ void tick() {
 
 void set_user(const std::string& id) {
     std::lock_guard<std::recursive_mutex> lk(g_m);
+    ++g_context_revision;
     g_wiiu_user = id;
     g_user = id;
     g_profile = MAIN_PROFILE;
@@ -228,6 +243,25 @@ void set_user(const std::string& id) {
 }
 
 // --- settings ---
+
+Context context() {
+    std::lock_guard<std::recursive_mutex> lk(g_m);
+    return {g_wiiu_user, g_profile, g_context_revision};
+}
+bool context_current(const Context& owner) {
+    std::lock_guard<std::recursive_mutex> lk(g_m);
+    return owner == Context{g_wiiu_user, g_profile, g_context_revision};
+}
+std::string get_str_in_context(const Context& owner, const char* key, const std::string& def) {
+    std::lock_guard<std::recursive_mutex> lk(g_m);
+    return context_current(owner) ? get_str(key, def) : def;
+}
+bool set_str_in_context(const Context& owner, const char* key, const std::string& value) {
+    std::lock_guard<std::recursive_mutex> lk(g_m);
+    if (!context_current(owner)) return false;
+    set_str(key, value);
+    return true;
+}
 
 bool get_bool(const char* key, bool def) {
     std::lock_guard<std::recursive_mutex> lk(g_m);
@@ -563,7 +597,27 @@ void add_recent_search(const char* service, const std::string& q) {
         }
     }
     json_array_insert_new(a, 0, json_string(t.c_str()));
-    while (json_array_size(a) > 12) json_array_remove(a, json_array_size(a) - 1);
+    while (json_array_size(a) > 20) json_array_remove(a, json_array_size(a) - 1);
+    mark_dirty();
+}
+
+void remove_recent_search(const char* service, const std::string& q) {
+    std::lock_guard<std::recursive_mutex> lk(g_m);
+    json_t* a = array_in(data_section("searches"), service);
+    for (size_t i = 0; i < json_array_size(a); i++) {
+        if (util::lower(json::str(json_array_get(a, i))) == util::lower(util::trim(q))) {
+            json_array_remove(a, i);
+            mark_dirty();
+            return;
+        }
+    }
+}
+
+void clear_recent_searches(const char* service) {
+    std::lock_guard<std::recursive_mutex> lk(g_m);
+    json_t* a = array_in(data_section("searches"), service);
+    if (json_array_size(a) == 0) return;
+    json_array_clear(a);
     mark_dirty();
 }
 
@@ -656,6 +710,7 @@ bool kids_profile() {
 bool switch_profile(const std::string& id) {
     std::lock_guard<std::recursive_mutex> lk(g_m);
     if (!find_profile(id)) return false;
+    ++g_context_revision;
     g_profile = id;
     g_own = id != MAIN_PROFILE;
     g_user = g_own ? id : g_wiiu_user;

@@ -8,6 +8,7 @@
 #include "app/updater.hpp"
 #include "core/http.hpp"
 #include "core/i18n.hpp"
+#include "core/json.hpp"
 #include "core/qr.hpp"
 #include "core/store.hpp"
 #include "core/util.hpp"
@@ -15,6 +16,7 @@
 #include "logger/logger.hpp"
 #include "platform/platform.hpp"
 #include "services/smb.hpp"
+#include "services/twitch_account.hpp"
 
 namespace bug_report {
 
@@ -95,6 +97,12 @@ Info gather() {
     // Every Wii U user's: the run before may have been someone else's.
     for (const char* key : PRIVATE_SETTINGS)
         for (const std::string& v : store::get_str_all(key)) add_secret(in.secrets, v);
+    for (const std::string& value : store::get_str_all("twitch_account_session")) {
+        const auto session = json::Doc::parse(value);
+        for (const char* key : {"access", "refresh", "user", "login", "display"})
+            add_secret(in.secrets, json::str(session.get(), {key}));
+    }
+    for (const auto& value : twitch_account::secrets()) add_secret(in.secrets, value);
     for (const std::string& server : store::get_str_all("jf_server")) add_secret(in.secrets, host_of(server));
     for (const smb::Share& s : smb::saved_shares()) add_secret(in.secrets, s.password);
     if (const char* home = getenv("HOME")) add_secret(in.secrets, home);  // desktop paths name the user

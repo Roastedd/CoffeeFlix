@@ -9,6 +9,7 @@
 
 #include <SDL2/SDL.h>
 
+#include <cstdint>
 #include <string>
 
 #include "core/input.hpp"
@@ -56,8 +57,9 @@ void init(SDL_Renderer* renderer);
 void shutdown();
 
 // Remote view: the GamePad has a picture of its own this frame, a texture drawn apart from the
-// window (which is the TV's). False in the other views, and while a keyboard is open, which both
-// screens show alike.
+// window (which is the TV's). False in the other views, and while the last button or stick used was
+// another controller's (or the GamePad is off): then the TV has the controls. A system keyboard opened
+// in the remote view shows on the GamePad only.
 bool pad_scene();
 // Resolve automatic view before drawing. The screen's playback capability must not depend on pad_scene().
 void begin_frame(bool playback_screen);
@@ -68,7 +70,9 @@ void set_tv_scene(bool on);
 // Draws into the GamePad's own picture while it's alive, when `on`; into the window's again after.
 class PadPass {
 public:
-    explicit PadPass(bool on);
+    // Defer only when everything in the pass draws through gfx. An empty
+    // deferred pass leaves the TV target untouched; real overlays still switch.
+    explicit PadPass(bool on, bool deferred = false);
     ~PadPass();
     PadPass(const PadPass&) = delete;
     PadPass& operator=(const PadPass&) = delete;
@@ -76,8 +80,16 @@ public:
 private:
     bool on_;
 };
-// Makes the GamePad's picture black (a first or a stale one).
-void clear_pad_scene();
+// Makes a first/stale GamePad picture black. An awake playback screen may omit
+// it only when it guarantees a full opaque redraw this frame.
+void clear_pad_scene(bool opaque_redraw = false);
+
+// Main-thread cumulative render-boundary counters. Target switches count actual
+// changes made through gfx since init(), not time spent on the GPU.
+struct RenderStats {
+    uint64_t scenes = 0, clears = 0, clear_skips = 0, target_switches = 0;
+};
+RenderStats render_stats();
 
 // In the remote view while a video plays on the TV: where the sound goes (0 the TV, 1 the GamePad's
 // speakers and headphones, 2 both). Not kept: it's the TV every time.

@@ -1,4 +1,5 @@
 // Search everything at once: YouTube, Jellyfin, Twitch, radio and podcasts.
+#include "audio/mixer.hpp"
 #include "core/i18n.hpp"
 #include "core/store.hpp"
 #include "core/tasks.hpp"
@@ -42,28 +43,63 @@ public:
         if (focus_in_group(top)) page_.focus_range(0, y + page_.scroll());
 
         if (query_.empty()) {
-            auto recent = store::recent_searches("global");
+            const auto recent = store::recent_searches("global");
             if (!recent.empty()) {
+                const float colw = W - x0 - 60;
                 text::draw(font::title, x0, y, tr("Recent searches"), t.text);
-                y += 50;
-                float cx = x0;
-                Id rg = id(g, "recent");
-                for (size_t i = 0; i < recent.size() && i < 10; i++) {
-                    float w = text::measure(font::small_bold, recent[i]) + 58;
-                    if (cx + w > W - 60) {
-                        cx = x0;
-                        y += 54;
-                    }
-                    if (chip(id(rg, (int64_t)i), Rect(cx, y, w, 42), recent[i].c_str(), false, rg, ic::HISTORY)) run(recent[i]);
-                    cx += w + 12;
+                if (button(id(top, "clear"), Rect(x0 + colw - 190, y - 6, 190, 44), tr("Clear all"), ic::DELETE, BTN_GHOST, top)) {
+                    // Searches here also teach the YouTube ideas: forget those too, or they stay after "Clear all".
+                    yt_recs::forget_searches(recent, true);
+                    store::clear_recent_searches("global");
+                    toast(tr("Search history cleared"), ic::DELETE);
+                    reset_focus();
+                    return;
                 }
-                y += 70;
+                y += 56;
+                const Id rg = id(g, "recent");
+                std::string forget, again;
+                for (size_t i = 0; i < recent.size() && i < 10; i++) {
+                    const Rect r(x0, y, colw, 58);
+                    const Id iid = id(rg, (int64_t)i);
+                    const bool visible = r.y < H + 40 && r.b() > -40;
+                    if (visible) {
+                        const Item it = focusable(iid, r, rg);
+                        gfx::fill_rrect(r, 14, Color(255, 255, 255, (uint8_t)(14 + 30 * it.f)));
+                        focus_ring(r, 14, it.f);
+                        text::icon(ic::HISTORY, 24, r.x + 32, r.cy(), gfx::lerp(t.text3, t.text2, it.f));
+                        text::draw_fit(font::body, r.x + 66, r.cy() - text::line_height(font::body) * 0.5f, r.w - 66 - 70, recent[i],
+                                       gfx::lerp(t.text2, t.text, 0.4f + 0.6f * it.f));
+                        if (it.f > 0.1f) text::icon(ic::CLOSE, 20, r.r() - 32, r.cy(), Color(255, 255, 255, (uint8_t)(150 * it.f)));
+                        if (it.clicked) again = recent[i];
+                        if (it.focused) {
+                            page_.focus_range(r.y + page_.scroll() - 20, r.b() + page_.scroll() + 20);
+                            if (input().pressed_(BTN_Y) || input().pressed_(BTN_X)) {
+                                input().eat(BTN_Y);
+                                input().eat(BTN_X);
+                                forget = recent[i];
+                            }
+                        }
+                    } else if (focusable(iid, r, rg).clicked) {
+                        again = recent[i];
+                    }
+                    y += 64;
+                }
+                if (!forget.empty()) {
+                    store::remove_recent_search("global", forget);
+                    yt_recs::forget_searches({forget}, false);
+                    audio::play(audio::SFX_BACK, 0.6f);
+                } else if (!again.empty()) {
+                    run(again);
+                }
+                y += 10;
             } else {
                 empty_state(Rect(x0, y, W - x0 - 60, 260), ic::SEARCH, tr("Find anything"),
                             tr("One search looks through everything you have turned on."));
                 y += 300;
             }
             page_.end(y + page_.scroll());
+            if (store::recent_searches("global").empty()) hint_bar({{"A", tr("Search")}, {"B", tr("Back")}});
+            else hint_bar({{"A", tr("Search")}, {"Y", tr("Forget")}, {"B", tr("Back")}});
             return;
         }
 
@@ -193,7 +229,7 @@ public:
                 c.icon = ic::RADIO;
                 return c;
             };
-            s.on_click = [this](int i) { play_audio(radio::make_source(radio_[i])); };
+            s.on_click = [this](int i) { play_radio_station(radio_[i]); };
             y += shelf(id(g, "radio"), x0, y, s, &page_) + 10;
         }
         if (!pods_.empty() || pods_loading_) {

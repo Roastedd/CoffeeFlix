@@ -117,7 +117,8 @@ void set_backdrop(const std::string& image_url);   // blurred ambient background
 void draw_background();
 void draw_overlays();                               // toasts, pointer cursor
 struct Hint { const char* button; const char* label; };
-void hint_bar(std::initializer_list<Hint> hints, float y = H - 44);
+// `right`: where the row ends (the screen's margin, or the edge of a card it sits in).
+void hint_bar(std::initializer_list<Hint> hints, float y = H - 44, float right = W - 48);
 
 // --- widgets ------------------------------------------------------------------------
 void spinner(float cx, float cy, float r, Color c, float width = 4);

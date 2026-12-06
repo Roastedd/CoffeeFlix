@@ -75,13 +75,22 @@ CFLAGS 		:= -Wall -Werror -Wno-unused-function -Wno-sign-compare $(OPTFLAGS) $(A
 			   -I$(DEVKITPRO)/portlibs/ppc/include/freetype2 \
 			   $(INCLUDE) -D__WIIU__ -D__WUT__
 
+# make NO_USB=1: no USB drives and no USB DVD drive. The public repository keeps a file named no-usb-in-this-build in its top
+# folder (the export never touches it), so its builds leave USB out without anyone having to remember the option.
+ifneq ($(wildcard no-usb-in-this-build),)
+NO_USB := 1
+endif
+ifeq ($(NO_USB),1)
+CFLAGS 		+= -DCOFFEEFLIX_NO_USB
+endif
+
 CXXFLAGS 	:= $(CFLAGS) -std=gnu++20
 
 ASFLAGS 	:= -g $(ARCH)
 LDFLAGS 	:= -g $(ARCH) $(RPXSPECS) -Wl,--gc-sections -Wl,-Map,$(notdir $*.map)
 
 PKGCONF 	:= $(DEVKITPRO)/portlibs/wiiu/bin/powerpc-eabi-pkg-config
-LIBS 		:= -lavformat -lavcodec -lswresample -lswscale -lavutil -lsmb2 \
+LIBS 		:= -lavformat -lavcodec -lswresample -lswscale -lavutil -lsmb2 -lmocha \
 			   $(shell $(PKGCONF) --libs --static SDL2_ttf SDL2_image libcurl jansson libzip) \
 			   -ltinyxml2 -lgif -ljpeg -lbrotlidec -lbrotlicommon -lmbedtls -lmbedx509 -lmbedcrypto -lz -lwut -lm
 
@@ -90,6 +99,11 @@ LIBS 		:= -lavformat -lavcodec -lswresample -lswscale -lavutil -lsmb2 \
 # containing include and lib
 #-------------------------------------------------------------------------------
 LIBDIRS 	:= $(TOPDIR)/deps/install $(PORTLIBS) $(WUT_ROOT)
+
+# Follow the same -L precedence as the link command. Copied SDK overlays can be
+# older than the patches in this checkout, and changing an archive must relink.
+FFMPEG_ARCHIVE := $(firstword $(foreach dir,$(LIBDIRS),$(wildcard $(dir)/lib/libavformat.a)))
+NATIVE_ARCHIVES := $(foreach lib,$(patsubst -l%,%,$(filter -l%,$(LIBS))),$(firstword $(foreach dir,$(LIBDIRS),$(wildcard $(dir)/lib/lib$(lib).a))))
 
 #-------------------------------------------------------------------------------
 # no real need to edit anything past this point unless you need to add additional
@@ -182,7 +196,7 @@ endif
 #-------------------------------------------------------------------------------
 all: $(BUILD)
 
-$(BUILD):
+$(BUILD): check-native-ffmpeg
 	@[ -d $@ ] || mkdir -p $@
 	@$(MAKE) --no-print-directory -C $(BUILD) -f $(CURDIR)/Makefile
 
@@ -202,9 +216,11 @@ DEPENDS := $(OFILES:.o=.d)
 #-------------------------------------------------------------------------------
 all : $(OUTPUT).wuhb
 
-$(OUTPUT).wuhb : $(OUTPUT).rpx
+# The public Twitch Client ID is bundled content, not a C++ input. Updating it
+# must repack the WUHB even when the executable itself has not changed.
+$(OUTPUT).wuhb : $(OUTPUT).rpx $(TOPDIR)/content/twitch-client-id.txt
 $(OUTPUT).rpx  : $(OUTPUT).elf
-$(OUTPUT).elf  : $(OFILES)
+$(OUTPUT).elf  : $(OFILES) $(NATIVE_ARCHIVES) | check-native-ffmpeg
 
 $(OFILES_SRC) : $(HFILES_BIN)
 
@@ -221,3 +237,7 @@ $(OFILES_SRC) : $(HFILES_BIN)
 #-------------------------------------------------------------------------------
 endif
 #-------------------------------------------------------------------------------
+
+.PHONY: check-native-ffmpeg
+check-native-ffmpeg:
+	@bash $(TOPDIR)/tools/check-native-ffmpeg.sh "$(FFMPEG_ARCHIVE)" "$(NM)" "$(AR)"

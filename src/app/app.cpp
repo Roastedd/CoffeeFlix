@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "audio/mixer.hpp"
+#include "core/thumb_pack.hpp"
 #include "core/blackbox.hpp"
 #include "core/cpu.hpp"
 #include "core/heartbeat.hpp"
@@ -23,6 +24,7 @@
 #include "core/sleep_timer.hpp"
 #include "core/stats.hpp"
 #include "core/store.hpp"
+#include "core/trail.hpp"
 #include "core/tasks.hpp"
 #include "core/util.hpp"
 #include "gfx/anim.hpp"
@@ -31,6 +33,8 @@
 #include "gfx/text.hpp"
 #include "logger/logger.hpp"
 #include "platform/platform.hpp"
+#include "platform/usb_drive.hpp"
+#include "platform/usb_storage.hpp"
 #include "screens/screens.hpp"
 #include "screens/youtube_common.hpp"
 #include "screens/widgets.hpp"
@@ -55,6 +59,11 @@
 #include "player/player.hpp"
 #include "services/jellyfin.hpp"
 #include "services/yt_account.hpp"
+#include "services/twitch_account.hpp"
+#include "services/twitch_chat.hpp"
+#if !defined(__WIIU__) && !defined(__ANDROID__)
+#include "screens/twitch_vod_fixture.hpp"
+#endif
 
 namespace app {
 
@@ -331,14 +340,26 @@ void frame(float dt) {
     bool video_playing = player::has_video() && (ps == player::PLAYING || ps == player::BUFFERING || ps == player::OPENING);
     ambient::begin(full && video_playing);
 
+    // A screen's opaque background is faded/slid during this transition, also
+    // after switching to the Pad target. It cannot replace the stale-picture
+    // clear until it is stationary and fully opaque.
+    const bool still = personal::reduce_motion();
+    const float tt = (float)(time() - g_trans_start) / (still ? 0.15f : 0.32f);
+    const float e = anim::ease_out_cubic(tt);
+    const bool transitioning = tt < 1.0f;
+
     // The GamePad remote: the window is the TV's, black unless the screen on top draws a video there
     // (tv_scene); everything else is drawn into the GamePad's own picture.
     pad_views::begin_frame(s && s->tv_scene());
     const bool pad_scene = pad_views::pad_scene();
     const bool own_tv = pad_scene && s && s->tv_scene();
     pad_views::set_tv_scene(own_tv);
-    if (pad_scene) pad_views::clear_pad_scene();
+    if (pad_scene) pad_views::clear_pad_scene(!transitioning && own_tv && s && s->redraws_pad_background());
     pad_views::PadPass pad_all(pad_scene && !own_tv);
+    // A screensaver that is fully up covers everything: the screens, rail and overlays still run (their layout, input and loading
+    // as ever) but send nothing to the GPU, which for the picture screensaver was every frame drawn twice.
+    const bool covered = ambient::covering() && !pad_scene;
+    if (covered) gfx::set_muted(true);
 
     if (!s || !s->draws_background()) draw_background();
     bool prompting = screens::prompt_active();
@@ -355,10 +376,6 @@ void frame(float dt) {
     }
 
     // Screen content with a slide/fade transition.
-    const bool still = personal::reduce_motion();  // a quick fade, nothing sliding
-    float tt = (float)(time() - g_trans_start) / (still ? 0.15f : 0.32f);
-    float e = anim::ease_out_cubic(tt);
-    bool transitioning = tt < 1.0f;
     if (transitioning) {
         gfx::push_alpha(std::min(1.0f, tt * 1.6f));
         gfx::push_transform(1.0f, 0, 0, still ? 0.0f : (1 - e) * 48.0f * g_trans_dir, 0);
@@ -369,7 +386,9 @@ void frame(float dt) {
         gfx::pop_alpha();
     }
     std::unique_ptr<pad_views::PadPass> pad_rest;  // what's left of the frame is the GamePad's, over its controls
-    if (own_tv) pad_rest = std::make_unique<pad_views::PadPass>(true);
+    // These post-screen overlays draw through gfx (the native keyboard is
+    // composited by SDL at present). Avoid a Pad/TV round trip when none draw.
+    if (own_tv) pad_rest = std::make_unique<pad_views::PadPass>(true, true);
 
     if (!full) {
         mini_player::draw();
@@ -412,6 +431,7 @@ void frame(float dt) {
         idle_mug::draw(dt, home_now && !celebrate::active());
     }
     draw_overlays();
+    if (covered) gfx::set_muted(false);
     ambient::draw();
     (void)dt;
 }
@@ -660,10 +680,12 @@ void open_section(Section s) {
 
 void use_profile(const std::string& id, bool go_home) {
     if (id != store::active_profile()) {
+        twitch_chat::stop();
         player::close();  // what the last profile was watching doesn't play on
         stats::flush();   // its activity goes to it, not to the next
         store::switch_profile(id);
         yt_account::reload();
+        twitch_account::reload();
         jellyfin::reload();
     } else {
         store::switch_profile(id);  // remembered as the one used last
@@ -693,26 +715,55 @@ bool g_returned = false;  // the console gave the app back; the main loop opens 
 // texture may still be using. It is opened again, at the same second, when the app is back.
 // Music and radio play on.
 void on_leaving_foreground() {
+    twitch_chat::stop();  // no chat socket in the background (it starts again with the video when the app is back)
+    trail::step("HOME: pausing the video");
     if (player::suspend_video()) {
+        // Closing the video queues its "stopped here" report to the server (Jellyfin, YouTube): it goes out while the network is still
+        // open to it, so this wait comes before the cancel below.
         const bool closed = player::wait_closed(2000);
         log_message(closed ? LOG_OK : LOG_WARNING, "App", closed ? "The video is closed while the app isn't in front"
                                                                : "The video is still closing");
     }
+    // Whatever is still on the network, however it got there (a video still opening, a session an earlier Back left closing, a
+    // download of the pictures): told to stop and waited for a moment, so that no thread is inside a transfer as the console takes
+    // the app out of the front. The 12:49 run on Nov 16 pressed HOME with four openers and four downloads stuck on a YouTube that
+    // would not load, and the HOME menu never came.
+    // Cancelling only ends transfers that are running: a worker that goes on to its next request (the Home rows ask Jellyfin for
+    // "Resume" and then "Next up") started one in the new round, and it ran for its whole 10 s timeout while the console had taken
+    // the network. GitHub #80: HOME, then Close from the Wii U Menu, and the closing waited for it until the watchdog ended the app
+    // and the console stayed on its loading screen. From here until the app is back, such requests fail at once. Background first,
+    // then the cancel: a request that starts in between is refused, and one that slipped past is ended by its own progress check.
+    http::set_background(true);
+    http::cancel_running();
+    {
+        const bool quiet = player::wait_closed(2000);
+        log_message(quiet ? LOG_OK : LOG_WARNING, "App", quiet ? "Nothing is on the network as the app leaves the front"
+                                                               : "A session is still closing as the app leaves the front");
+    }
     dev_log::flush_now();
+    trail::step("HOME: video done");
 }
 
-void on_returned() { g_returned = true; }
+void on_returned() {
+    http::set_background(false);
+    g_returned = true;
+}
 
 // Closed from the HOME menu (Wii U). The player's decoder and downloads are let go of now, while
 // the system is still waiting on the app, and not after the app has told it that it's done: a decoder
 // that never returned from closing there is what a frozen console looked like. Should anything
 // still hang from here on, the watchdog ends the process.
 void on_exiting() {
+    trail::step("closing: the player");
     exit_watchdog::arm(CLOSE_DEADLINE);
     g_quit = true;
-    player::close();
+    player::close();  // queues its "stopped here" report to the server, which goes out while the network is still open to it
     bool closed = player::wait_closed(2000);
     log_message(closed ? LOG_OK : LOG_WARNING, "App", closed ? "The player has closed" : "The player is still closing");
+    // Closing from the HOME menu: nothing new goes on the network, and what is running ends (GitHub #80). Background first, then the
+    // cancel, as at HOME.
+    http::set_background(true);
+    http::cancel_running();
     dev_log::flush_now();
 }
 
@@ -721,6 +772,7 @@ void on_exiting() {
 struct Closing {
     double start = util::now_seconds();
     void step(const char* what) const {
+        trail::step("closing: %s", what);
         log_message(LOG_OK, "App", "Closing: %s (%.0f ms in)", what, (util::now_seconds() - start) * 1000);
         dev_log::flush_now();
     }
@@ -729,7 +781,16 @@ struct Closing {
 }  // namespace
 
 int run(int, char**) {
+    // The Wii U's folder is known at once (the trail then covers the platform's own start); elsewhere it is chosen by init().
+    if (!platform::data_dir().empty()) {
+        util::make_dirs(platform::data_dir());
+        trail::begin(platform::data_dir().c_str());
+    }
+    trail::step("start");
     if (!platform::init()) return 1;
+    util::make_dirs(platform::data_dir());
+    trail::begin(platform::data_dir().c_str());  // once: not again where it began above
+    trail::step("platform started");
     crash_report::install(platform::data_dir());
     platform::Lifecycle lifecycle;
     lifecycle.leaving_foreground = on_leaving_foreground;
@@ -738,15 +799,18 @@ int run(int, char**) {
     platform::set_lifecycle(lifecycle);
     log_to_file(platform::data_dir());
     log_message(LOG_OK, "App", "CoffeeFlix starting on %s", platform::name());
+    trail::report_last_run();
     crash_report::report_last_run(platform::data_dir());
     blackbox::report_last_run(platform::data_dir());
     cpu::ThreadTag cpu_tag("main");
 
     SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "1");
+    trail::step("SDL starting");
     if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO) != 0) {
         log_message(LOG_ERROR, "App", "SDL_Init failed: %s", SDL_GetError());
         return 1;
     }
+    trail::step("SDL started");
     IMG_Init(IMG_INIT_JPG | IMG_INIT_PNG | IMG_INIT_WEBP);
     // Everything is laid out at 1280x720 (the logical size below). The Wii U draws it at the TV's
     // size when that's 1080p, and SDL makes the GamePad a 1280x720 copy.
@@ -762,6 +826,7 @@ int run(int, char**) {
     }
     SDL_Window* window = SDL_CreateWindow("CoffeeFlix", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, win_w, win_h,
                                           platform::is_wiiu() ? 0 : SDL_WINDOW_RESIZABLE);
+    trail::step("window made");
     SDL_Renderer* renderer = SDL_CreateRenderer(window, -1, SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC);
     if (!renderer) renderer = SDL_CreateRenderer(window, -1, 0);
     if (!window || !renderer) {
@@ -784,26 +849,38 @@ int run(int, char**) {
     SDL_RendererInfo info;
     if (SDL_GetRendererInfo(renderer, &info) == 0) log_message(LOG_OK, "App", "Renderer: %s, drawing at %dx%d", info.name, win_w, win_h);
     platform::post_video_init(window, renderer);
+    trail::step("screen ready");
 
     std::string content = platform::content_dir();
     gfx::init(renderer);
     pad_views::init(renderer);
     if (!text::init(content)) log_message(LOG_ERROR, "App", "Fonts missing in %s", content.c_str());
+    trail::step("pictures and text ready");
     store::load(platform::data_dir() + "/coffeeflix.json");
+    trail::step("settings loaded");
     store::set_user(platform::user_id());
     lock::init(platform::data_dir());
     i18n::init(content);
     http::init(content + "/cacert.pem", platform::tune_socket);
     http::set_verify_tls(store::get_bool("verify_tls", true));
     tasks::init();
+    twitch_account::reload();
     images::init(platform::is_wiiu() ? (80u << 20) : (256u << 20));
+    trail::step("sound starting");
     audio::init();
+    trail::step("sound started");
     player::init();
     sound_settings::apply();
     ui::init();
     ui::set_accent((int)store::get_int("accent", 0));
     g_rail_group = ui::id("rail");
     updater::init();
+    if (usbstorage::supported() && store::get_int("usb_used", 0)) {  // a USB drive used before: ready for the resume cards on Home
+        tasks::submit(tasks::API, [] {
+            usbstorage::scan();
+            return std::function<void()>();
+        });
+    }
 #ifdef __ANDROID__
     {  // a coffeeflix.json copied over from the Wii U (Receive files, or adb push into the media folder)
         const auto imported = settings_import::run();
@@ -811,6 +888,12 @@ int run(int, char**) {
     }
 #endif
 
+    // An older version kept a file for each small picture in a thumbs folder: they live in one file now.
+    tasks::submit(tasks::API, [] {
+        thumb_pack::remove_old_folder();
+        thumb_pack::tidy(30);  // pictures not made or seen for a month
+        return std::function<void()>();
+    });
     stats::app_opened();
     open_section(personal::start_section());
     if (store::has_other_profiles()) {
@@ -829,6 +912,28 @@ int run(int, char**) {
         else if (!strncmp(open, "screentime:", 11)) push(screens::make_screen_time(open + 11));
         else if (!strcmp(open, "updates")) push(screens::make_update());
         else if (!strcmp(open, "jellyfin")) push(screens::make_jellyfin());
+        else if (!strcmp(open, "stability")) push(screens::make_stability_lab());
+        else if (!strcmp(open, "usb-drive")) push(screens::make_usb_drive());
+        else if (!strcmp(open, "usb-storage")) push(screens::make_usb_storage());
+        else if (!strcmp(open, "radio")) push(screens::make_radio());
+        else if (!strcmp(open, "twitch")) push(screens::make_twitch());
+        else if (!strcmp(open, "twitch-signin")) push(screens::make_twitch_signin());
+#if !defined(__WIIU__) && !defined(__ANDROID__)
+        else if (!strncmp(open, "twitch-vod-fixture:", 19)) {
+            push(screens::make_twitch_vod_fixture(open + 19));
+        }
+        else if (!strncmp(open, "twitch-fixture:", 15)) {
+            player::Source source;
+            source.url = open + 15;
+            source.service = "twitch";
+            source.id = "fixture_channel";
+            source.title = "Twitch chat layout fixture";
+            source.subtitle = "Local test video";
+            source.live = true;
+            source.remember_position = false;
+            screens::play_video(source);
+        }
+#endif
         else if (!strncmp(open, "photos:", 7)) {  // the viewer on the pictures of a folder
             std::vector<std::string> paths;
             if (DIR* d = opendir(open + 7)) {
@@ -884,6 +989,7 @@ int run(int, char**) {
     Input in;
     RawInput raw;
     Uint64 last = SDL_GetPerformanceCounter();
+    trail::step("running");
     while (platform::running() && !g_quit) {
         Uint64 now = SDL_GetPerformanceCounter();
         float dt = (float)((now - last) / (double)SDL_GetPerformanceFrequency());
@@ -898,6 +1004,7 @@ int run(int, char**) {
         tasks::pump();
         g_profile.mark(PH_CALLBACKS);
         updater::tick();
+        twitch_account::tick();
         stats::tick();
         check_screen_time();
         dev_log::tick();
@@ -906,6 +1013,11 @@ int run(int, char**) {
         if (g_returned) {  // after the console's callbacks, SDL's among them, have all run
             g_returned = false;
             player::resume_video();
+            // The surviving player screen still has the same channel key, so its
+            // normal source-change synchronization cannot restart chat after HOME.
+            const auto resumed = player::source();
+            if (resumed.service == "twitch" && !resumed.id.empty() && !store::kids_profile())
+                twitch_chat::start(resumed.id);
         }
         player::update();
         {   // the sleep timer: stops what plays, with the sound fading out before, or at the end of this one
@@ -931,9 +1043,26 @@ int run(int, char**) {
         }
         g_profile.mark(PH_PLAYER);
 
+        // The picture screensaver draws only as often as its picture changes on the screen (see ambient::frame_gap_ms): a frame is left out
+        // by not drawing and not presenting, and the last one stays on the screen. What it saves is the GPU's work for hours on end.
+        float frame_dt = dt;
+        {
+            static double drawn_at = 0;
+            const int gap = (in.idle_time > 5.0 && platform::fixed_dt() <= 0) ? ambient::frame_gap_ms() : 0;
+            const double clock_now = util::now_seconds();
+            if (gap > 0 && drawn_at > 0 && (clock_now - drawn_at) * 1000.0 < gap) {
+                SDL_Delay(8);
+                g_profile.mark(PH_PRESENT);
+                g_profile.end();
+                continue;
+            }
+            if (gap > 0 && drawn_at > 0) frame_dt = (float)std::min(0.25, clock_now - drawn_at);  // the time of the frames left out too
+            drawn_at = gap > 0 ? clock_now : 0;
+        }
+
         gfx::begin_frame(gfx::BLACK);
-        ui::begin_frame(in, dt);
-        frame(dt);
+        ui::begin_frame(in, frame_dt);
+        frame(frame_dt);
         ui::end_frame();
         g_profile.mark(PH_SCREEN);
         gfx::end_frame();
@@ -952,6 +1081,7 @@ int run(int, char**) {
     }
 
     log_message(LOG_OK, "App", "Shutting down");
+    platform::allow_gpu_probe(false);  // the black box must not ask the GPU while it is being shut down (it is stopped at the very end)
     exit_watchdog::arm(CLOSE_DEADLINE);
     const Closing closing;
     closing.step("updater and mini player");
@@ -962,12 +1092,21 @@ int run(int, char**) {
     g_stack.clear();
     closing.step("player");
     player::shutdown();
+    usbstorage::close();  // USB disks read by the app: files closed, raw devices given back
+    usbdrive::close();  // a USB DVD drive taken from the system: given back
     g_stack.clear();
     closing.step("saving");
     stats::flush();
     store::save_now();
     closing.step("tasks");
-    http::cancel_running();  // the workers may be waiting for a slow server
+    // The workers may be waiting for a slow server, and one that goes on to its next request after this cancel would start a
+    // transfer of its own (GitHub #80): none start now.
+    http::set_background(true);
+    http::cancel_running();
+    // Native DNS can be uninterruptible. Keep shared state alive until the chat
+    // worker joins; the already-armed process watchdog handles a stuck resolver.
+    // In particular, never detach into HTTP/SDL/static-state destruction.
+    while (!twitch_chat::shutdown(250)) {}
     tasks::shutdown();
     closing.step("sound");
     audio::shutdown();
@@ -987,6 +1126,7 @@ int run(int, char**) {
     blackbox::stop();
     log_shutdown();
     platform::shutdown();
+    trail::finish();
     return 0;
 }
 

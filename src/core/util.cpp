@@ -1,4 +1,5 @@
 #include "core/util.hpp"
+#include "core/io_marker.hpp"
 
 #include <sys/stat.h>
 #include <algorithm>
@@ -408,6 +409,7 @@ bool make_dirs(const std::string& path) {
 }
 
 bool read_file(const std::string& path, std::string& out) {
+    iomark::Scope io("read", path.c_str());
     FILE* f = fopen(path.c_str(), "rb");
     if (!f) return false;
     fseek(f, 0, SEEK_END);
@@ -420,6 +422,7 @@ bool read_file(const std::string& path, std::string& out) {
 }
 
 bool write_file_atomic(const std::string& path, std::string_view data) {
+    iomark::Scope io("write", path.c_str());
     std::string tmp = path + ".tmp";
     FILE* f = fopen(tmp.c_str(), "wb");
     if (!f) return false;

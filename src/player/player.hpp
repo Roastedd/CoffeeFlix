@@ -59,11 +59,15 @@ struct Source {
     int sustainable_bitrate = 0; // optional automatic selection ceiling from measured host capacity
     double start = 0;            // seconds
     bool live = false;           // no seeking, unknown duration
+    int disc_title = 0;          // a DVD (url: its image or VIDEO_TS.IFO): which title, 0 for the film (dvd.hpp)
     std::vector<std::pair<std::string, std::string>> external_subs;  // {label, url or path}
     int subtitle_mode = -1;      // -1: normal default, 0: explicit off, 1: prefer a language
     std::string subtitle_language;
     bool subs_auto = true;       // turn the first external track on (with the "on by default" setting)
     std::vector<SkipSegment> skip_segments;
+    // Chapters the service knows (YouTube: read from the description), {start in seconds, title}. Used when the stream has
+    // none of its own.
+    std::vector<std::pair<double, std::string>> chapters;
 
     // UI / bookkeeping
     std::string title, subtitle, artwork;
@@ -119,6 +123,11 @@ struct Source {
     // Explicit user choices only; automatic fallback never changes saved preferences.
     std::function<void(bool subtitles, const std::string& language, bool enabled)> on_track_choice;
     std::function<void(double position, bool finished)> on_stop;
+
+    // Strict background opener barrier: fail/retry if prior sessions have not
+    // finished cleanup within the bounded wait. Unlike one_connection, never
+    // proceed concurrently after that wait. Radio opts in defensively.
+    bool require_previous_close = false;
 };
 
 enum State { IDLE, OPENING, BUFFERING, PLAYING, PAUSED, ENDED, FAILED };
@@ -130,8 +139,10 @@ struct Track {
 };
 
 void init();
-// Closes the session and waits (at most 3 s) for it to finish closing. When that doesn't happen,
-// what the stuck close-down may still use is left alone: the process is about to end anyway.
+// Main thread: closes and waits for owned sessions before shared-runtime teardown.
+// Three seconds is a warning threshold, not permission to abandon ownership. The app
+// arms an outer process-exit watchdog for native I/O that cannot be interrupted;
+// standalone callers must likewise own completion or provide that outer bound.
 void shutdown();
 // Waits until sessions that were closed have finished letting go of their decoders and downloads,
 // for at most `milliseconds`. False when one still hasn't.
@@ -243,6 +254,19 @@ std::vector<Track> subtitle_tracks();
 int subtitle_track();       // -1 = off
 void set_subtitle_track(int index);
 std::string subtitle_text();
+// A subtitle that is a picture (DVD), showing now: drawn from `tex` (the part u × v of it) over `rect` of the
+// video's picture, which is frame_w × frame_h pixels as coded. False when none shows.
+struct SubtitleImage {
+    SDL_Texture* tex = nullptr;
+    SDL_Rect rect{};
+    float u = 1, v = 1;
+    int frame_w = 0, frame_h = 0;
+};
+bool subtitle_image(SubtitleImage& out);
+// Where the chapters start, in seconds (empty: none). A file's own, or a DVD title's.
+std::vector<double> chapters();
+// Their titles, one for each of chapters() ("" for one with none): from the file, or the service (YouTube's description).
+std::vector<std::string> chapter_titles();
 // Label of a segment that was just skipped (once), for a toast.
 std::string take_skip_notice();
 // Auto just stepped the quality down (once), for a toast.

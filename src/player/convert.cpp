@@ -77,6 +77,14 @@ bool yuv_bt709(const AVFrame* f) {
     return f->colorspace == AVCOL_SPC_BT709 || (f->colorspace == AVCOL_SPC_UNSPECIFIED && f->height >= 700);
 }
 
+bool frame_interlaced(const AVFrame* f) {
+#ifdef AV_FRAME_FLAG_INTERLACED
+    return (f->flags & AV_FRAME_FLAG_INTERLACED) != 0;
+#else
+    return f->interlaced_frame != 0;
+#endif
+}
+
 bool yuv_full_range(const AVFrame* f) {
     return f->color_range == AVCOL_RANGE_JPEG || f->format == AV_PIX_FMT_YUVJ420P;
 }
@@ -144,9 +152,30 @@ void FrameConverter::convert_rows(const AVFrame* f, uint8_t* dst, int pitch, int
     }
 }
 
-bool FrameConverter::convert(const AVFrame* f, uint8_t* dst, int pitch) {
-    const int fmt = f->format;
+bool FrameConverter::convert(const AVFrame* src, uint8_t* dst, int pitch, bool deinterlace) {
+    const int fmt = src->format;
     bool fast = fmt == AV_PIX_FMT_YUV420P || fmt == AV_PIX_FMT_YUVJ420P || fmt == AV_PIX_FMT_NV12;
+    AVFrame smoothed;  // the picture with its luma replaced: a view, nothing in it is freed
+    const AVFrame* f = src;
+    if (fast && deinterlace && src->height >= 3) {
+        const int w = src->width, h = src->height;
+        luma_.resize((size_t)w * h);
+        for (int y = 0; y < h; y++) {
+            const uint8_t* mid = src->data[0] + (size_t)y * src->linesize[0];
+            uint8_t* out = luma_.data() + (size_t)y * w;
+            if (y == 0 || y == h - 1) {
+                std::memcpy(out, mid, w);
+                continue;
+            }
+            const uint8_t* up = mid - src->linesize[0];
+            const uint8_t* down = mid + src->linesize[0];
+            for (int x = 0; x < w; x++) out[x] = (uint8_t)((up[x] + 2 * mid[x] + down[x] + 2) >> 2);
+        }
+        smoothed = *src;
+        smoothed.data[0] = luma_.data();
+        smoothed.linesize[0] = w;
+        f = &smoothed;
+    }
     if (fast) {
         bt709_ = yuv_bt709(f);
         full_range_ = yuv_full_range(f);
