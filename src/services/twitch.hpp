@@ -35,7 +35,7 @@ Streams top_streams(int count = 30);
 Streams game_streams(const std::string& game, int count = 40);
 Categories top_categories(int count = 30);
 Streams search(const std::string& query);
-Streams followed();  // favorites that are live right now (offline ones included, flagged)
+Streams followed();  // Local favorites with live status; account follows live in twitch_api.
 
 bool is_followed(const std::string& login);
 bool toggle_follow(const Stream& s);

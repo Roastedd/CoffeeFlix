@@ -48,6 +48,14 @@ OTHER LIBRARIES
 SDL 2 (zlib License)
 --------------------
 Copyright (C) 1997-2026 Sam Lantinga <slouken@libsdl.org>
+
+Wii U port by devkitPro, based on SDL 2.32.10, commit
+a8f1e43a4a9d70cbae397433e1a3dd40113679aa.
+Modified for CoffeeFlix: YUV video rendering and scaling, separate GamePad
+output/audio controls, external decoder-frame lifetime handling, and an optional
+per-texture YUV colour matrix. These are application-linked library changes.
+Source and plainly marked patches: tools/build-deps.sh and tools/patches/sdl2
+in CoffeeFlix's published source; upstream https://github.com/devkitPro/SDL.
   
 This software is provided 'as-is', without any express or implied
 warranty.  In no event will the authors be held liable for any damages

@@ -1,5 +1,7 @@
 #include "logger/logger.hpp"
 
+#include "core/io_marker.hpp"
+
 #include <unistd.h>
 
 #include <atomic>
@@ -82,6 +84,7 @@ void write_out(const Line& l) {
     g_file_tail.push_back(l.file);
     if (g_file_tail.size() > FILE_CARRY) g_file_tail.pop_front();
     // Written through to the card: the last lines matter most when the console froze.
+    iomark::Scope io("log", g_file_path.c_str());
     std::fflush(g_file);
     fsync(fileno(g_file));
     g_written.fetch_add(1);

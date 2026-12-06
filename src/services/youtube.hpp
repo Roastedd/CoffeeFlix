@@ -62,6 +62,22 @@ extern const char* PARAMS_POPULAR_WEEK;
 
 Results search(const std::string& query, const std::string& params = PARAMS_VIDEOS,
                const std::string& continuation = "");
+
+// What a search can be narrowed by (the choices YouTube's own Filters offer). Videos only.
+enum class SortBy { RELEVANCE = 0, RATING = 1, DATE = 2, VIEWS = 3 };
+enum class UploadDate { ANY = 0, HOUR = 1, TODAY = 2, WEEK = 3, MONTH = 4, YEAR = 5 };
+enum class Length { ANY = 0, SHORT = 1 /* under 4 minutes */, LONG = 2 /* over 20 */, MEDIUM = 3 /* 4 to 20 */ };
+struct SearchFilters {
+    SortBy sort = SortBy::RELEVANCE;
+    UploadDate date = UploadDate::ANY;
+    Length length = Length::ANY;
+    bool live = false;
+    bool any() const { return sort != SortBy::RELEVANCE || date != UploadDate::ANY || length != Length::ANY || live; }
+};
+// The `params` for search() that ask for these: PARAMS_VIDEOS for none, PARAMS_POPULAR_WEEK's for views + this week.
+std::string search_params(const SearchFilters& f);
+// What YouTube suggests for a search that starts like this (a few words each), best first. Blocking; empty when it can't.
+std::vector<std::string> autocomplete(const std::string& query);
 Results trending();
 Results channel_videos(const std::string& channel_id, const std::string& continuation = "");
 // One tab of a channel page. The first page also fills `header` (name, avatar, subscribers...).

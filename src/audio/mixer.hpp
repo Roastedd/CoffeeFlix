@@ -48,10 +48,9 @@ void stream_set_volume(float v);  // 0..MAX_GAIN, linear
 void levels(float out[16]);
 
 // --- UI sounds ------------------------------------------------------------------
-// (the sounds themselves are in audio/ui_sounds.hpp: Sfx, SoundStyle)
+// (the sounds themselves are in audio/ui_sounds.hpp: Sfx)
 void play(Sfx s, float volume = 1.0f);
 void set_sfx_enabled(bool on);
-void set_sfx_style(SoundStyle style);   // Subtle (the soft set) or Classic (the old beeps)
 // How loud the interface sounds are: the slider's 0..1, which sounds ever more even as it goes (the square of it is what plays).
 void set_sfx_volume(float v);
 void set_sfx_ticks(bool on);            // the tick when the selector moves, apart from the rest

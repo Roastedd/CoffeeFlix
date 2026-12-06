@@ -34,6 +34,13 @@ struct Surprise {
     Kind kind = K_OTHER;
 };
 
+// Folders directly under a root that are not the viewer's: the console's own files, and the app's own caches (small
+// pictures, station logos...), which are pictures to a file listing but were never put there to be looked at.
+inline std::vector<std::string> default_skip_top() {
+    std::vector<std::string> skip = {"wiiu", "System Volume Information", "$RECYCLE.BIN", "thumbs", "logos", "research", "radio-lists"};
+    return skip;
+}
+
 Surprise pick_surprise(const SurpriseOptions& options);
 
 // The ones picked lately, kept for the profile in use (the last 20), so a pick is not what came just before.

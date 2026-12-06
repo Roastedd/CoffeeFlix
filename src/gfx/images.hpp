@@ -18,6 +18,7 @@ enum Flags {
     BLUR = 1,       // tiny, blurred copy for ambient backdrops
     NO_EVICT = 2,   // keep resident (app icons)
     FOCUS = 4,      // once decoded, find where the people are in it (focus_of)
+    CACHE = 8,      // a small logo from a site: kept on the card for the next time; a big one is not fetched
 };
 
 struct Image {

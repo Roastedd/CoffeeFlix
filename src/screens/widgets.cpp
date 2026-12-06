@@ -95,7 +95,7 @@ bool card(Id id, const Rect& ir, CardShape shape, const CardInfo& c, Id group, i
     focus_glow(r, it.f);
     gfx::shadow(r, 12, Color(0, 0, 0, 80));
 
-    const images::Image* img = c.image.empty() ? nullptr : images::get(c.image, c.image_w, 0);
+    const images::Image* img = c.image.empty() ? nullptr : images::get(c.image, c.image_w, 0, c.cache_image ? images::CACHE : 0);
     if (img && img->ready) {
         gfx::fill_rrect(r, rad, Color(20, 18, 24, 255));
         gfx::image_cover(img->tex, img->w, img->h, r, rad, Color(255, 255, 255, (uint8_t)(255 * images::fade(img))));
@@ -234,7 +234,9 @@ float shelf(Id id, float x, float y, const ShelfSpec& s, Page* page) {
         float rx = x + i * (iw + gap) - sx;
         Rect r(rx, y, iw, ih);
         Id iid = ui::id(group, (int64_t)i);
-        bool visible = rx < ui::W + 40 && rx + iw > -40;
+        // On the screen, horizontally and vertically: a shelf below the fold (a page may stack several) would
+        // otherwise draw all its visible cards for nothing, one draw call each, which on the Wii U was 20 ms a frame.
+        bool visible = rx < ui::W + 40 && rx + iw > -40 && y < ui::H + 20 && y + total_h > -20;
         bool clicked;
         bool focused_now;
         if (visible) {

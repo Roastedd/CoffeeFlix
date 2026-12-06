@@ -359,6 +359,22 @@ bool has_profile() {
 
 int version() { return g_version.load(); }
 
+void forget_searches(const std::vector<std::string>& queries, bool everything) {
+    std::lock_guard<std::mutex> lk(g_m);
+    load_locked();
+    std::vector<std::string> gone = queries;
+    if (everything) gone.insert(gone.end(), g_b.searches.begin(), g_b.searches.end());
+    for (const std::string& q : gone) {
+        const std::string t = util::trim(q);
+        for (const std::string& w : tokens(t)) g_b.topics.erase(w);
+        g_b.searches.erase(std::remove_if(g_b.searches.begin(), g_b.searches.end(),
+                                          [&](const std::string& s) { return util::lower(s) == util::lower(t); }),
+                           g_b.searches.end());
+    }
+    if (everything) g_b.searches.clear();
+    learned_locked();
+}
+
 void reset() {
     {
         std::lock_guard<std::mutex> lk(g_m);

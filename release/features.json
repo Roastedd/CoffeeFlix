@@ -26,5 +26,12 @@
     "supporter-updates",
     "youtube-community",
     "remember-subtitles"
+  ],
+  "2.6.0": [
+    "dvd-playback",
+    "games-library",
+    "more-file-types",
+    "twitch-account",
+    "twitch-watching"
   ]
 }

@@ -1,5 +1,7 @@
 #include "screens/surprise.hpp"
 
+#include "core/io_marker.hpp"
+
 #include <dirent.h>
 #include <sys/stat.h>
 
@@ -33,6 +35,7 @@ bool has_extension(const std::string& name) {
 // One listing, names only: no stat for each entry, which is what makes a card slow. A folder is what the system
 // says is one, or (where it does not say) a name without an extension.
 Names list_names(const std::string& dir, SurpriseScope scope, const std::vector<std::string>& skip) {
+    iomark::Scope io("list", dir.c_str());
     Names out;
     DIR* d = opendir(dir.c_str());
     if (!d) return out;

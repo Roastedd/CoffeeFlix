@@ -1,4 +1,6 @@
 #include "player/player.hpp"
+#include "platform/usb_storage.hpp"
+#include "storage/volumes.hpp"
 
 extern "C" {
 #include <libavcodec/avcodec.h>
@@ -41,10 +43,14 @@ extern "C" {
 #include "logger/logger.hpp"
 #include "platform/platform.hpp"
 #include "player/convert.hpp"
+#include "player/yuv_matrix.hpp"
+#include "player/video_upload_timing.hpp"
 #include "player/http_io.hpp"
 #include "player/h264_packet.hpp"
 #include "player/orientation.hpp"
+#include "player/dvd.hpp"
 #include "player/smb_io.hpp"
+#include "player/vob_io.hpp"
 #include "player/subtitles.hpp"
 #include "services/smb.hpp"
 
@@ -206,6 +212,7 @@ struct VFrame {
     // textures); anything else is converted to RGBA on the CPU.
     Uint32 format = SDL_PIXELFORMAT_RGBA32;
     SDL_YUV_CONVERSION_MODE yuv_mode = SDL_YUV_CONVERSION_BT601;
+    bool full709_matrix = false;  // explicit per-texture matrix, not SDL's full-range BT.601 mode
     AVFrame* yuv = av_frame_alloc();
     std::vector<uint8_t> rgba;
 
@@ -215,11 +222,17 @@ struct VFrame {
     ~VFrame() { av_frame_free(&yuv); }
 };
 
+// If custom texture setup fails, queued and later frames use the correct CPU
+// conversion. The renderer must never silently substitute the JPEG/601 matrix.
+std::atomic<bool> g_custom_yuv_ok{true};
+
 // The texture format and conversion for a picture the renderer can take as it is.
-// SDL has no full range BT.709, so those pictures stay on the CPU converter.
-bool yuv_texture_format(const AVFrame* f, Uint32& format, SDL_YUV_CONVERSION_MODE& mode) {
+// Standard SDL has no full-range BT.709. The app-linked Wii U renderer can set
+// that matrix per texture; other renderers retain the existing CPU conversion.
+bool yuv_texture_format(const AVFrame* f, Uint32& format, SDL_YUV_CONVERSION_MODE& mode, bool& full709_matrix) {
     bool full = yuv_full_range(f), bt709 = yuv_bt709(f);
-    if (full && bt709) return false;
+    full709_matrix = full && bt709;
+    if (full709_matrix && (!platform::has_video_yuv_matrix() || !g_custom_yuv_ok.load())) return false;
     switch (f->format) {
         case AV_PIX_FMT_NV12: format = SDL_PIXELFORMAT_NV12; break;
         case AV_PIX_FMT_YUV420P:
@@ -278,6 +291,9 @@ struct Session {
     size_t max_frames = 4;
 
     AtomicSeconds seek_target;
+    // Read this much before the next seek's spot (input 0, once), its pictures and sound left out as in any
+    // exact seek: subtitles turned on find the line that is already showing.
+    std::atomic<int> seek_lead_ms{0};
     std::atomic<bool> seeking{false};
     // The viewer's seeks play from the keyframe before the spot asked for (seek_asked; from
     // seek_from): input 0 finds it and moves seek_target there (while `snapping`) before the
@@ -304,7 +320,19 @@ struct Session {
     uint32_t sub_generation = 0;
     int sub_stream = -1;       // embedded stream index in input 0, or -1
     int sub_external = -1;     // index into src.external_subs
+    int sub_disc_id = -1;      // a disc's subtitles, by stream id (dvd_io_subtitles()): their stream comes later
     Subtitles subs;
+    // Subtitles that are pictures (DVD): the newest few, as RGBA pixels, under sub_m.
+    struct ImageCue {
+        double start = 0, end = 0;
+        int x = 0, y = 0, w = 0, h = 0;  // in the video's picture
+        std::vector<uint8_t> rgba;
+        uint32_t serial = 0;
+    };
+    std::deque<ImageCue> image_cues;
+    size_t image_bytes = 0;
+    std::vector<double> chapters;  // where the chapters start (seconds), under meta_m
+    std::vector<std::string> chapter_titles;  // one for each, "" when it has none
 
     // Playback clock as of the last update(), for the video thread.
     AtomicSeconds clock_now;
@@ -376,6 +404,8 @@ struct Session {
     struct {
         double since = 0, last_update = 0;
         double show_time = 0, show_max = 0, gap_max = 0;
+        double flush_time = 0, flush_max = 0, bind_time = 0, bind_max = 0;
+        unsigned native_binds = 0;
         int shown = 0, bound = 0, late = 0, updates = 0, slow_updates = 0;
     } stats;
 
@@ -395,6 +425,15 @@ std::shared_ptr<Session> g_s;
 uint32_t g_next_id = 1;
 float g_speed = 1;  // the playback speed picked, kept for the next videos until the app closes
 std::atomic<int> g_closers{0};
+constexpr int PREVIOUS_CLOSE_WAIT_MS = 3000;
+
+// Fixed stage names and a local session number only: never URLs, station names,
+// account identifiers or server replies. A stuck native operation leaves its
+// last begin stage available without logging on each poll/read.
+void session_stage(const Session& s, const char* stage) {
+    if (s.original.require_previous_close || s.original.service == "radio")
+        log_message(LOG_DEBUG, "PlayerLife", "session %u: %s", s.id, stage);
+}
 // The Wii U has one hardware H.264 decoder: a new session waits until the previous one has
 // closed it (sessions close in the background).
 std::atomic<int> g_hw_busy{0};
@@ -419,14 +458,22 @@ Source g_empty_src;
 
 SDL_Texture* g_tex = nullptr;
 int g_tex_w = 0, g_tex_h = 0;
+// The texture picture subtitles are drawn from: one, as big as the largest shown, updated when the picture changes.
+SDL_Texture* g_sub_tex = nullptr;
+int g_sub_tex_w = 0, g_sub_tex_h = 0;
+uint32_t g_sub_shown = 0;
 Uint32 g_tex_format = 0;
 SDL_YUV_CONVERSION_MODE g_tex_mode = SDL_YUV_CONVERSION_BT601;
+bool g_tex_full709_matrix = false;
 SDL_ScaleMode g_tex_scale = SDL_ScaleModeLinear;
 uint32_t g_shown_gen = 0;
 double g_shown_pts = -1;
 // Frames the video texture draws from or drew from last (the GPU can still be reading those until
 // the screen has been updated twice since), newest first.
 AVFrame* g_bound[3] = {};
+
+// >= 0: a radio station is opening, FFmpeg's connection messages are logged (up to 80 lines).
+std::atomic<int> g_trace_lines{-1};
 
 std::vector<Source> g_queue;
 int g_queue_index = -1;
@@ -466,10 +513,74 @@ double ts_to_sec(int64_t ts, AVRational tb) { return ts == AV_NOPTS_VALUE ? -1 :
 // Developer updates are on (updater::developer()): developer settings apply.
 bool developer() { return store::get_bool("update_dev_unlocked", false) && store::get_bool("update_dev", false); }
 
-// Frees custom I/O (smb://, chunked http) that avformat_close_input() leaves.
+// Opens the decoder of embedded subtitle stream `index` of `fmt` (sub_m held). A disc's subtitles get the disc's
+// colours first.
+bool open_subtitle_decoder(Session& s, AVFormatContext* fmt, int index) {
+    if (s.sdec) avcodec_free_context(&s.sdec);
+    AVStream* st = fmt->streams[index];
+    dvd_io_prepare_subtitle(fmt, st);
+    const AVCodec* c = avcodec_find_decoder(st->codecpar->codec_id);
+    if (!c || !(s.sdec = avcodec_alloc_context3(c))) return false;
+    avcodec_parameters_to_context(s.sdec, st->codecpar);
+    s.sdec->pkt_timebase = st->time_base;
+    if (avcodec_open2(s.sdec, c, nullptr) < 0) {
+        avcodec_free_context(&s.sdec);
+        return false;
+    }
+    st->discard = AVDISCARD_DEFAULT;
+    s.sub_stream = index;
+    return true;
+}
+
+// A subtitle that is a picture (sub_m held): kept as RGBA, the newest few (at most IMAGE_CUE_BYTES of them).
+// A DVD subtitle shows until the next one, so a new one ends those before it.
+constexpr size_t IMAGE_CUE_BYTES = 6 << 20;
+std::atomic<uint32_t> g_image_serial{0};  // over all sessions: the texture shows the one with this number
+void add_image_cue(Session& s, double start, double end, const AVSubtitleRect* rc) {
+    if (rc->w <= 0 || rc->h <= 0 || rc->w > 4096 || rc->h > 4096 || !rc->data[0] || !rc->data[1]) return;
+    for (Session::ImageCue& c : s.image_cues)
+        if (c.start < start && c.end > start) c.end = start;
+    Session::ImageCue cue;
+    cue.start = start;
+    cue.end = end;
+    cue.x = rc->x;
+    cue.y = rc->y;
+    cue.w = rc->w;
+    cue.h = rc->h;
+    cue.serial = ++g_image_serial;
+    cue.rgba.resize((size_t)rc->w * rc->h * 4);
+    const uint32_t* pal = (const uint32_t*)rc->data[1];  // 0xAARRGGBB
+    const int colours = rc->nb_colors > 0 ? std::min(rc->nb_colors, 256) : 256;
+    uint8_t* out = cue.rgba.data();
+    for (int y = 0; y < rc->h; y++) {
+        const uint8_t* row = rc->data[0] + (size_t)y * rc->linesize[0];
+        for (int x = 0; x < rc->w; x++, out += 4) {
+            const uint32_t c = row[x] < colours ? pal[row[x]] : 0;
+            out[0] = (uint8_t)(c >> 16);
+            out[1] = (uint8_t)(c >> 8);
+            out[2] = (uint8_t)c;
+            out[3] = (uint8_t)(c >> 24);
+        }
+    }
+    s.image_bytes += cue.rgba.size();
+    s.image_cues.push_back(std::move(cue));
+    while (s.image_bytes > IMAGE_CUE_BYTES && s.image_cues.size() > 1) {
+        s.image_bytes -= s.image_cues.front().rgba.size();
+        s.image_cues.pop_front();
+    }
+}
+
+void clear_image_cues(Session& s) {
+    s.image_cues.clear();
+    s.image_bytes = 0;
+}
+
+// Frees custom I/O (smb://, chunked http, DVD title files) that avformat_close_input() leaves.
 void free_custom_io(AVIOContext* pb) {
     smb_io_free(pb);
     http_io_free(pb);
+    vob_io_free(pb);
+    dvd_io_free(pb);
 }
 
 void close_input(AVFormatContext** fmt) {
@@ -479,6 +590,12 @@ void close_input(AVFormatContext** fmt) {
 }
 
 AVFormatContext* open_input(Session& s, const std::string& url, Input& in) {
+    struct Stage {
+        Session& session;
+        bool second;
+        ~Stage() { session_stage(session, second ? "input 1: open returned" : "input 0: open returned"); }
+    } stage{s, &in == &s.in[1]};
+    session_stage(s, stage.second ? "input 1: open begin" : "input 0: open begin");
     AVFormatContext* fmt = avformat_alloc_context();
     fmt->interrupt_callback.callback = interrupt_cb;
     fmt->interrupt_callback.opaque = &s.abort;
@@ -491,6 +608,33 @@ AVFormatContext* open_input(Session& s, const std::string& url, Input& in) {
         if (!(fmt->pb = smb_io_open(url, &s.abort, err))) {
             avformat_free_context(fmt);
             if (!s.abort) set_error(s, err);
+            return nullptr;
+        }
+        fmt->flags |= AVFMT_FLAG_CUSTOM_IO;
+    } else if (std::string inner; !network && !rtmp && disc_file_path(url, inner)) {
+        // A file on a data disc in the USB drive (a video or a song among the files of a CD or DVD)
+        std::string err;
+        if (!(fmt->pb = disc_file_open(DVD_DRIVE_PATH, inner, &s.abort, err))) {
+            avformat_free_context(fmt);
+            if (!s.abort) set_error(s, err);
+            return nullptr;
+        }
+        fmt->flags |= AVFMT_FLAG_CUSTOM_IO;
+    } else if (!network && !rtmp && dvd_is_disc_path(util::starts_with(url, "file://") ? url.substr(7) : url)) {
+        // A disc image or a VIDEO_TS folder: the film of the disc as one stream
+        std::string err;
+        if (!(fmt->pb = dvd_io_open(util::starts_with(url, "file://") ? url.substr(7) : url, s.src.disc_title, &s.abort, err))) {
+            avformat_free_context(fmt);
+            if (!s.abort) set_error(s, err);
+            return nullptr;
+        }
+        fmt->flags |= AVFMT_FLAG_CUSTOM_IO;
+    } else if (!network && !rtmp && vob_has_more_parts(util::starts_with(url, "file://") ? url.substr(7) : url)) {
+        // A DVD title in parts (VTS_01_1.VOB, VTS_01_2.VOB ...): one stream from the picked part on
+        std::string err;
+        if (!(fmt->pb = vob_io_open(util::starts_with(url, "file://") ? url.substr(7) : url, &s.abort, err))) {
+            avformat_free_context(fmt);
+            if (!s.abort) set_error(s, err.empty() ? util::fmt(tr("Couldn't open stream (%s)"), "VOB") : err);
             return nullptr;
         }
         fmt->flags |= AVFMT_FLAG_CUSTOM_IO;
@@ -518,9 +662,12 @@ AVFormatContext* open_input(Session& s, const std::string& url, Input& in) {
 
     AVDictionary* opts = nullptr;
     if (s.src.http_only) av_dict_set(&opts, "protocol_whitelist", "http,https,tcp,tls,crypto", 0);
+    // A live stream (radio, Twitch, YouTube live) starts sooner with a short look: what it is shows in its first
+    // fraction of a second, and on the Wii U's Wi-Fi 1 MB is seconds of downloading before anything plays.
+    const bool short_look = s.src.live && (network || rtmp);
     if (network && custom_pb) {
-        fmt->probesize = 1 << 20;
-        fmt->max_analyze_duration = 2 * AV_TIME_BASE;
+        fmt->probesize = short_look ? 512 << 10 : 1 << 20;
+        fmt->max_analyze_duration = short_look ? AV_TIME_BASE : 2 * AV_TIME_BASE;
     } else if (network) {
         std::string hdrs;
         for (auto& [k, v] : s.src.headers) hdrs += k + ": " + v + "\r\n";
@@ -535,26 +682,55 @@ AVFormatContext* open_input(Session& s, const std::string& url, Input& in) {
         if (http::verify_tls() && util::file_exists(http::ca_bundle()))
             av_dict_set(&opts, "ca_file", http::ca_bundle().c_str(), 0);
         av_dict_set(&opts, "http_persistent", "1", 0);
-        fmt->probesize = 1 << 20;
-        fmt->max_analyze_duration = 2 * AV_TIME_BASE;
+        fmt->probesize = short_look ? 512 << 10 : 1 << 20;
+        fmt->max_analyze_duration = short_look ? AV_TIME_BASE : 2 * AV_TIME_BASE;
     } else if (rtmp) {
         av_dict_set(&opts, "rw_timeout", "15000000", 0);  // not "timeout": for RTMP that means listening
         fmt->probesize = 1 << 20;
         fmt->max_analyze_duration = 2 * AV_TIME_BASE;
+    } else if (dvd_io_is(fmt)) {
+        // IFO already supplies the movie duration. Avoid seeking the optical
+        // drive to the tail merely to estimate it, and bound initial analysis.
+        fmt->probesize = 1 << 20;
+        fmt->max_analyze_duration = 2 * AV_TIME_BASE;
+        fmt->skip_estimate_duration_from_pts = 1;
     } else {
         fmt->probesize = 4 << 20;
     }
 
     std::string path = util::starts_with(url, "file://") ? url.substr(7) : url;
-    int r = avformat_open_input(&fmt, path.c_str(), nullptr, &opts);
+    if (storage::is_volume_path(path)) usbstorage::ensure(path);  // a file on a USB drive plugged in since the app started
+    // A radio station that does not answer is found out from what FFmpeg says while it connects.
+    struct Trace {
+        bool on;
+        explicit Trace(bool b) : on(b) {
+            if (on) {
+                g_trace_lines = 0;
+                av_log_set_level(AV_LOG_DEBUG);
+            }
+        }
+        ~Trace() {
+            if (on) {
+                av_log_set_level(AV_LOG_INFO);
+                g_trace_lines = -1;
+            }
+        }
+    } trace(s.src.live && s.src.service == "radio" && network);
+    int r = avformat_open_input(&fmt, storage::ffmpeg_name(path).c_str(), nullptr, &opts);
     av_dict_free(&opts);
     if (r < 0) {
         free_custom_io(custom_pb);
-        if (!s.abort) set_error(s, util::fmt(tr("Couldn't open stream (%s)"), av_err(r).c_str()));
+        if (!s.abort) {
+            if (storage::is_volume_path(path) && !usbstorage::present(path)) set_error(s, tr("The USB drive isn't connected. Plug it in and try again."));
+            else set_error(s, util::fmt(tr("Couldn't open stream (%s)"), av_err(r).c_str()));
+        }
         return nullptr;
     }
+    dvd_io_describe(fmt);  // Preserve the IFO duration before stream analysis.
+    if (trace.on) log_message(LOG_OK, "FFmpeg", "radio: connected, looking at the stream");
     r = avformat_find_stream_info(fmt, nullptr);
     if (r < 0 && !s.abort) log_message(LOG_WARNING, "Player", "find_stream_info: %s", av_err(r).c_str());
+    dvd_io_describe(fmt);
     return fmt;
 }
 
@@ -740,6 +916,8 @@ const char* codec_display_name(AVCodecID id) {
         case AV_CODEC_ID_OPUS: return "Opus";
         case AV_CODEC_ID_VORBIS: return "Vorbis";
         case AV_CODEC_ID_ALAC: return "ALAC";
+        case AV_CODEC_ID_PCM_DVD: return "LPCM";
+        case AV_CODEC_ID_DTS: return "DTS";
         default: return avcodec_get_name(id);
     }
 }
@@ -900,6 +1078,7 @@ void demux_loop(std::shared_ptr<Session> sp, int idx) {
             const uint32_t gen = s.gen;
             const double t = s.seek_target;
             const bool snap = idx == 0 && s.snapping;
+            const double lead = idx == 0 ? s.seek_lead_ms.exchange(0) / 1000.0 : 0;
             lk.unlock();
             // An earlier failed read stays in the I/O context, and would turn the file's real end into "I/O error".
             if (in.fmt->pb) in.fmt->pb->error = 0;
@@ -910,7 +1089,7 @@ void demux_loop(std::shared_ptr<Session> sp, int idx) {
                 if (r < 0) r = avformat_seek_file(in.fmt, -1, INT64_MIN, ts, INT64_MAX, AVSEEK_FLAG_BACKWARD);
                 if (r < 0) log_message(LOG_WARNING, "Player", "Seek failed: %s", av_err(r).c_str());
             };
-            seek_to(t);
+            seek_to(std::max(0.0, t - lead));
             if (snap) {
                 // From the keyframe the video landed on, as at a start (open_session): the pictures
                 // up to the spot would be downloaded and decoded only to be dropped, and the
@@ -1028,6 +1207,10 @@ void demux_loop(std::shared_ptr<Session> sp, int idx) {
             else s.aq.push(copy, gen, at);
         } else if (idx == 0) {
             std::lock_guard<std::mutex> lk(s.sub_m);
+            // A disc's chosen subtitles: their stream appears with their first picture.
+            if (s.sub_disc_id >= 0 && s.sub_stream < 0 && st->id == s.sub_disc_id &&
+                st->codecpar->codec_type == AVMEDIA_TYPE_SUBTITLE)
+                open_subtitle_decoder(s, in.fmt, pkt->stream_index);
             if (pkt->stream_index == s.sub_stream && s.sdec) {
             AVSubtitle sub;
             int got = 0;
@@ -1036,8 +1219,17 @@ void demux_loop(std::shared_ptr<Session> sp, int idx) {
                 double end = sub.end_display_time ? ts_to_sec(pkt->pts, st->time_base) + sub.end_display_time / 1000.0
                                                   : start + ts_to_sec(pkt->duration, st->time_base);
                 if (end <= start) end = start + 4;
+                // Pictures go by the playback clock, which starts at the file's start time.
+                const double base = in.fmt->start_time != AV_NOPTS_VALUE ? in.fmt->start_time / (double)AV_TIME_BASE : 0;
+                if (sub.num_rects == 0)  // "nothing now": ends the picture showing
+                    for (Session::ImageCue& c : s.image_cues)
+                        if (c.start < start - base && c.end > start - base) c.end = start - base;
                 for (unsigned i = 0; i < sub.num_rects; i++) {
                     AVSubtitleRect* rc = sub.rects[i];
+                    if (rc->type == SUBTITLE_BITMAP) {
+                        add_image_cue(s, start - base, end - base, rc);
+                        continue;
+                    }
                     bool sign = false;
                     std::string txt = rc->ass ? Subtitles::strip_ass(rc->ass, &sign) : rc->text ? rc->text : "";
                     if (!txt.empty()) s.subs.add(start, end, txt, sign);
@@ -1103,6 +1295,7 @@ void video_loop(std::shared_ptr<Session> sp) {
     cpu::ThreadTag tag("video");
     Session& s = *sp;
     FrameConverter conv;
+    bool color_path_reported = false;
     AVFrame* frame = av_frame_alloc();
     uint32_t dec_gen = s.gen;
     bool drained = false;
@@ -1392,14 +1585,37 @@ void video_loop(std::shared_ptr<Session> sp) {
             vf->pts = pts;
             vf->gen = dec_gen;
             bool ok = true;
-            if (yuv_texture_format(frame, vf->format, vf->yuv_mode)) {
+            // Interlaced MPEG-2 pictures (DVD video shot on video) are smoothed on the CPU path: the renderer's own YUV path
+            // would show the combing of the two fields.
+            const bool interlaced = s.vdec->codec_id == AV_CODEC_ID_MPEG2VIDEO && frame_interlaced(frame);  // not the hardware H.264 path
+            vf->full709_matrix = false;
+            // The Wii U's decoder does not say the range or the matrix of its pictures: what the stream says of itself
+            // (a full-range "yuvj420p" stream, BT.709) is used then, and not the limited-range default.
+            if (frame->color_range == AVCOL_RANGE_UNSPECIFIED && s.vdec->color_range != AVCOL_RANGE_UNSPECIFIED)
+                frame->color_range = s.vdec->color_range;
+            if (frame->colorspace == AVCOL_SPC_UNSPECIFIED && s.vdec->colorspace != AVCOL_SPC_UNSPECIFIED)
+                frame->colorspace = s.vdec->colorspace;
+            const bool gpu_yuv = !interlaced && yuv_texture_format(frame, vf->format, vf->yuv_mode, vf->full709_matrix);
+            if (!color_path_reported) {
+                color_path_reported = true;
+                const char* pixel = av_get_pix_fmt_name((AVPixelFormat)frame->format);
+                const char* range = av_color_range_name(frame->color_range);
+                const char* space = av_color_space_name(frame->colorspace);
+                log_message(LOG_OK, "Player", "Decoded color: %s, range %s (%d), space %s (%d); full %d, BT.709 %d; %s",
+                            pixel ? pixel : "unknown", range ? range : "unknown", (int)frame->color_range,
+                            space ? space : "unknown", (int)frame->colorspace, yuv_full_range(frame), yuv_bt709(frame),
+                            gpu_yuv ? (vf->full709_matrix ? "GPU YUV with full-range BT.709 matrix" : "GPU YUV with standard matrix")
+                                    : (interlaced ? "CPU RGBA with deinterlacing" : "CPU RGBA"));
+            }
+            if (gpu_yuv) {
                 av_frame_move_ref(vf->yuv, frame);
             } else {
                 vf->format = SDL_PIXELFORMAT_RGBA32;
                 vf->yuv_mode = SDL_YUV_CONVERSION_BT601;
+                vf->full709_matrix = false;
                 vf->rgba.resize((size_t)vf->w * vf->h * 4);
                 platform::video_frame_cpu_read(frame);
-                ok = conv.convert(frame, vf->rgba.data(), vf->w * 4);
+                ok = conv.convert(frame, vf->rgba.data(), vf->w * 4, interlaced);
             }
             av_frame_unref(frame);
             if (!ok) continue;
@@ -1648,21 +1864,44 @@ void load_subtitles_async(std::shared_ptr<Session> sp, std::string u, uint32_t g
 void open_session(std::shared_ptr<Session> sp) {
     cpu::ThreadTag tag("opening");
     Session& s = *sp;
+    session_stage(s, "opener: begin");
+    struct EndStage {
+        Session& session;
+        ~EndStage() { session_stage(session, session.abort ? "opener: cancelled" : "opener: returned"); }
+    } end_stage{s};
     double t = now();
     auto lap = [&](const std::string& step) {
         double t2 = now();
         if (t2 - t >= 0.05) s.startup += util::fmt("%s %.1f s, ", step.c_str(), t2 - t);
         t = t2;
     };
-    // One stream at a time on some accounts: the last channel's connection goes first.
+    if (s.src.require_previous_close) {
+        session_stage(s, "opener: waiting for previous cleanup");
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(PREVIOUS_CLOSE_WAIT_MS);
+        while (g_closers.load() > 0) {
+            if (s.abort) return;
+            if (std::chrono::steady_clock::now() >= deadline) {
+                if (s.abort) return;
+                session_stage(s, "opener: previous cleanup timed out");
+                set_error(s, tr("Previous playback is still closing. Try again in a moment."));
+                return;  // no resolver, connection or decoder may start yet
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        if (s.abort) return;
+        session_stage(s, "opener: previous cleanup complete");
+    }
+    // Existing best-effort account limit: its legacy timeout still proceeds.
     for (int i = 0; s.src.one_connection && g_closers > 0 && i < 300 && !s.abort; i++)
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
     if (s.src.resolve) {
+        session_stage(s, "opener: resolve begin");
         s.step = 0;
         std::string err;
         Source resolved = s.src;
         resolved.resolve_cancel = &s.abort;
         bool ok = resolved.resolve(resolved, err);
+        session_stage(s, "opener: resolve returned");
         resolved.resolve_cancel = nullptr;
         if (s.abort) return;
         if (!ok) {
@@ -1705,6 +1944,7 @@ void open_session(std::shared_ptr<Session> sp) {
     }
     if (s.abort) return;
     s.step = 3;
+    session_stage(s, "opener: decoder setup begin");
 
     AVFormatContext* f0 = s.in[0].fmt;
     int v = av_find_best_stream(f0, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
@@ -1717,19 +1957,45 @@ void open_session(std::shared_ptr<Session> sp) {
     for (unsigned i = 0; i < f0->nb_streams; i++) {
         AVStream* st = f0->streams[i];
         if (st->codecpar->codec_type == AVMEDIA_TYPE_AUDIO) audio_tracks.push_back(Track{(int)i, stream_label(st, ++n_audio), stream_language(st)});
-        if (st->codecpar->codec_type == AVMEDIA_TYPE_SUBTITLE) {
+        if (st->codecpar->codec_type == AVMEDIA_TYPE_SUBTITLE && !dvd_io_is(f0)) {  // a disc's: below
             AVCodecID id = st->codecpar->codec_id;
             if (id == AV_CODEC_ID_SUBRIP || id == AV_CODEC_ID_TEXT || id == AV_CODEC_ID_ASS || id == AV_CODEC_ID_SSA ||
-                id == AV_CODEC_ID_MOV_TEXT || id == AV_CODEC_ID_WEBVTT)
+                id == AV_CODEC_ID_MOV_TEXT || id == AV_CODEC_ID_WEBVTT || id == AV_CODEC_ID_DVD_SUBTITLE)
                 sub_tracks.push_back(Track{(int)i, stream_label(st, (int)sub_tracks.size() + 1), stream_language(st)});
         }
     }
+    // A disc's subtitles, as its tables list them (2000 + their number).
+    for (const DiscSubtitle& d : dvd_io_subtitles(f0)) {
+        const int k = (int)sub_tracks.size() + 1;
+        sub_tracks.push_back(Track{2000 + d.stream_id - 0x20, d.language.empty() ? util::fmt(tr("Track %d"), k) : d.language,
+                                   language_code(d.language)});
+    }
     for (size_t i = 0; i < s.src.external_subs.size(); i++)
         sub_tracks.push_back(Track{1000 + (int)i, s.src.external_subs[i].first, language_code(s.src.external_subs[i].first)});
+    // Chapters: the file's, or a disc's.
+    std::vector<double> chapters;
+    std::vector<std::string> chapter_titles;
+    for (unsigned i = 0; i < f0->nb_chapters; i++) {
+        chapters.push_back(f0->chapters[i]->start * av_q2d(f0->chapters[i]->time_base) -
+                           (f0->start_time != AV_NOPTS_VALUE ? f0->start_time / (double)AV_TIME_BASE : 0));
+        const auto* name = av_dict_get(f0->chapters[i]->metadata, "title", nullptr, 0);
+        chapter_titles.push_back(name ? util::trim(name->value) : std::string());
+    }
+    if (chapters.empty()) chapters = dvd_io_chapters(f0);
+    if (chapters.empty())  // the service's own list (YouTube: from the description)
+        for (const auto& c : s.src.chapters) {
+            chapters.push_back(c.first);
+            chapter_titles.push_back(c.second);
+        }
+    chapter_titles.resize(chapters.size());
+    if (chapters.size() > 1 || !dvd_io_subtitles(f0).empty())
+        log_message(LOG_DEBUG, "Player", "%zu chapters, %zu subtitle tracks", chapters.size(), sub_tracks.size());
     {
         std::lock_guard<std::mutex> lk(s.meta_m);
         s.audio_tracks = std::move(audio_tracks);
         s.sub_tracks = std::move(sub_tracks);
+        s.chapters = std::move(chapters);
+        s.chapter_titles = std::move(chapter_titles);
     }
 
     if (s.inputs == 2) {
@@ -1855,7 +2121,15 @@ void open_session(std::shared_ptr<Session> sp) {
         const auto wanted = language_code(s.src.subtitle_language);
         for (const auto& track : s.sub_tracks) if (wanted.empty() || track.language == wanted) { subtitle = track.index; break; }
     } else if (s.src.subtitle_mode < 0 && !s.src.external_subs.empty() && s.src.subs_auto && store::get_bool("subs_default_on", true)) subtitle = 1000;
-    if (subtitle >= 1000) {
+    if (subtitle >= 2000) {  // a disc's: opened when its stream turns up (or now, when it is there)
+        std::lock_guard<std::mutex> lk(s.sub_m);
+        s.sub_disc_id = 0x20 + subtitle - 2000;
+        for (unsigned i = 0; i < f0->nb_streams; i++)
+            if (f0->streams[i]->id == s.sub_disc_id && f0->streams[i]->codecpar->codec_type == AVMEDIA_TYPE_SUBTITLE) {
+                open_subtitle_decoder(s, f0, (int)i);
+                break;
+            }
+    } else if (subtitle >= 1000) {
         const std::string u = s.src.external_subs[subtitle - 1000].second;
         if (util::starts_with(u, "http")) {
             // Not waited for: the video starts, and the captions show up when they have arrived.
@@ -1876,16 +2150,7 @@ void open_session(std::shared_ptr<Session> sp) {
         }
     } else if (subtitle >= 0) {
         std::lock_guard<std::mutex> lk(s.sub_m);
-        auto* st = f0->streams[subtitle];
-        const AVCodec* c = avcodec_find_decoder(st->codecpar->codec_id);
-        if (c) {
-            s.sdec = avcodec_alloc_context3(c);
-            if (s.sdec) {
-                avcodec_parameters_to_context(s.sdec, st->codecpar); s.sdec->pkt_timebase = st->time_base;
-                if (avcodec_open2(s.sdec, c, nullptr) >= 0) { st->discard = AVDISCARD_DEFAULT; s.sub_stream = subtitle; }
-                else avcodec_free_context(&s.sdec);
-            }
-        }
+        open_subtitle_decoder(s, f0, subtitle);
     }
 
     if (s.src.start > 1 && s.seekable) {
@@ -1915,11 +2180,13 @@ void open_session(std::shared_ptr<Session> sp) {
         s.seek_target = 0;
     }
 
+    session_stage(s, "opener: decoder setup complete");
     log_message(LOG_OK, "Player", "Opened: %s (%s)%s", s.src.title.c_str(), s.codec.c_str(), s.live ? " [live]" : "");
     if (s.abort) return;
     s.opened_at = now();
     s.state = BUFFERING;
     s.buffering_since = now();
+    session_stage(s, "opener: start playback threads");
     for (int i = 0; i < s.inputs; i++) s.in[i].thread = std::thread(demux_loop, sp, i);
     if (s.has_video) s.vthread = std::thread(video_loop, sp);
     if (s.has_audio) s.athread = std::thread(audio_loop, sp);
@@ -1927,6 +2194,7 @@ void open_session(std::shared_ptr<Session> sp) {
 
 void teardown(std::shared_ptr<Session> sp) {
     Session& s = *sp;
+    session_stage(s, "cleanup: begin");
     s.abort = true;
     s.vq.wake();
     s.aq.wake();
@@ -1936,11 +2204,23 @@ void teardown(std::shared_ptr<Session> sp) {
         std::lock_guard<std::mutex> lk(s.fm);
     }
     s.fcv.notify_all();
-    if (s.opener.joinable()) s.opener.join();
-    for (auto& in : s.in)
-        if (in.thread.joinable()) in.thread.join();
-    if (s.vthread.joinable()) s.vthread.join();
-    if (s.athread.joinable()) s.athread.join();
+    if (s.opener.joinable()) {
+        session_stage(s, "cleanup: join opener begin"); s.opener.join();
+        session_stage(s, "cleanup: join opener complete");
+    }
+    for (int i = 0; i < 2; ++i) if (s.in[i].thread.joinable()) {
+        session_stage(s, i ? "cleanup: join input 1 begin" : "cleanup: join input 0 begin");
+        s.in[i].thread.join();
+        session_stage(s, i ? "cleanup: join input 1 complete" : "cleanup: join input 0 complete");
+    }
+    if (s.vthread.joinable()) {
+        session_stage(s, "cleanup: join video begin"); s.vthread.join();
+        session_stage(s, "cleanup: join video complete");
+    }
+    if (s.athread.joinable()) {
+        session_stage(s, "cleanup: join audio begin"); s.athread.join();
+        session_stage(s, "cleanup: join audio complete");
+    }
     s.vq.flush();
     s.aq.flush();
     {
@@ -1960,8 +2240,12 @@ void teardown(std::shared_ptr<Session> sp) {
     }
     if (s.adec) avcodec_free_context(&s.adec);
     if (s.sdec) avcodec_free_context(&s.sdec);
-    for (auto& in : s.in)
-        if (in.fmt) close_input(&in.fmt);  // also frees custom (smb://, chunked http) I/O
+    for (int i = 0; i < 2; ++i) if (s.in[i].fmt) {
+        session_stage(s, i ? "cleanup: close input 1 begin" : "cleanup: close input 0 begin");
+        close_input(&s.in[i].fmt);  // also frees custom (smb://, chunked http) I/O
+        session_stage(s, i ? "cleanup: close input 1 complete" : "cleanup: close input 0 complete");
+    }
+    session_stage(s, "cleanup: complete");
 }
 
 double master_clock(Session& s) {
@@ -2044,14 +2328,36 @@ void destroy_texture() {
 // Puts the picture into the video texture: points the texture at it where the GPU can read the
 // decoder's frame as it is (the frame is kept, f.yuv left empty), else uploads it. True for the
 // former.
-bool upload_frame(VFrame& f) {
+bool upload_frame(VFrame& f, FrameUploadTiming* timing = nullptr) {
+    if (timing) *timing = {};
     SDL_Renderer* r = gfx::renderer();
-    if (!g_tex || g_tex_w != f.w || g_tex_h != f.h || g_tex_format != f.format || g_tex_mode != f.yuv_mode) {
+    auto cpu_fallback = [&]() {
+        platform::video_frame_cpu_read(f.yuv);
+        FrameConverter converter;
+        f.rgba.resize((size_t)f.w * f.h * 4);
+        if (!converter.convert(f.yuv, f.rgba.data(), f.w * 4)) {
+            log_message(LOG_ERROR, "Player", "Could not convert a custom-color frame on the CPU");
+            return false;
+        }
+        f.format = SDL_PIXELFORMAT_RGBA32;
+        f.yuv_mode = SDL_YUV_CONVERSION_BT601;
+        f.full709_matrix = false;
+        return upload_frame(f, timing);
+    };
+    if (f.full709_matrix && !g_custom_yuv_ok.load()) return cpu_fallback();
+    if (!g_tex || g_tex_w != f.w || g_tex_h != f.h || g_tex_format != f.format || g_tex_mode != f.yuv_mode ||
+        g_tex_full709_matrix != f.full709_matrix) {
         platform::main_phase("video: creating the display texture");
         destroy_texture();
         SDL_SetYUVConversionMode(f.yuv_mode);  // renderers read it when they make the texture or draw it
         g_tex = SDL_CreateTexture(r, f.format, SDL_TEXTUREACCESS_STREAMING, f.w, f.h);
         if (!g_tex) return false;
+        if (f.full709_matrix && !platform::set_video_yuv_matrix(g_tex, yuv_matrix(true, true).data())) {
+            log_message(LOG_WARNING, "Player", "Custom YUV matrix unavailable; retaining correct CPU colors: %s", SDL_GetError());
+            g_custom_yuv_ok = false;
+            destroy_texture();
+            return cpu_fallback();
+        }
         SDL_SetTextureBlendMode(g_tex, SDL_BLENDMODE_NONE);
         SDL_SetTextureScaleMode(g_tex, SDL_ScaleModeLinear);
         g_tex_scale = SDL_ScaleModeLinear;
@@ -2059,12 +2365,33 @@ bool upload_frame(VFrame& f) {
         g_tex_h = f.h;
         g_tex_format = f.format;
         g_tex_mode = f.yuv_mode;
+        g_tex_full709_matrix = f.full709_matrix;
     }
     g_shown_pts = f.pts;
     g_shown_gen = f.gen;
     const AVFrame* y = f.yuv;
-    platform::main_phase("video: binding a decoded hardware picture");
-    if (f.format == SDL_PIXELFORMAT_NV12 && platform::show_video_frame(g_tex, y)) {
+    bool bound = false;
+    if (f.format == SDL_PIXELFORMAT_NV12) {
+        const bool native = platform::is_wiiu();
+        if (native) {
+            // The native setter already flushes at this exact boundary before
+            // waiting on the previous binding. Hoist that flush so the two wall
+            // costs can be distinguished; its subsequent empty flush is safe.
+            // Decoder references and the mandatory GPU wait remain unchanged.
+            platform::main_phase("video: flushing queued renderer work");
+            const double started = now();
+            SDL_RenderFlush(r);
+            if (timing) timing->flush_seconds = now() - started;
+        }
+        platform::main_phase("video: binding a decoded hardware picture");
+        const double started = native ? now() : 0;
+        bound = platform::show_video_frame(g_tex, y);
+        if (timing && native) {
+            timing->bind_seconds = now() - started;
+            timing->native_binds = 1;
+        }
+    }
+    if (bound) {
         AVFrame* keep = g_bound[2] ? g_bound[2] : av_frame_alloc();
         av_frame_unref(keep); // SDL has completed reads of all prior bindings
         g_bound[2] = g_bound[1];
@@ -2350,6 +2677,17 @@ void start_session(const Source& src, int pref_audio, const Source* prepared = n
 // streams repeat a harmless one ("Late SEI is not implemented") for every frame. Its chatter
 // below warnings is left out.
 void ffmpeg_log(void* avcl, int level, const char* fmt, va_list vl) {
+    if (g_trace_lines.load() >= 0 && level <= AV_LOG_DEBUG) {
+        if (g_trace_lines.fetch_add(1) < 80) {
+            char text[600];
+            int pre = 0;
+            av_log_format_line(nullptr, level, fmt, vl, text, sizeof(text), &pre);
+            size_t n = std::strlen(text);
+            while (n && (text[n - 1] == '\n' || text[n - 1] == '\r' || text[n - 1] == ' ')) text[--n] = 0;
+            if (n) log_message(LOG_OK, "FFmpeg", "radio: %s", text);
+        }
+        return;
+    }
     if (level > AV_LOG_WARNING) return;
     char line[1024];
     int prefix = 0;  // no "[h264 @ 0x...]": the address would make every message distinct
@@ -2610,10 +2948,15 @@ bool wait_closed(int milliseconds) {
 void shutdown() {
     close();
     if (!wait_closed(3000)) {
-        log_message(LOG_WARNING, "Player", "A closing session is still busy; leaving it to the end of the app");
-        return;
+        log_message(LOG_WARNING, "Player", "A closing session is still busy; retaining the runtime until cleanup completes");
+        // Native DNS/TLS/close can ignore cancellation. The app arms its process
+        // exit watchdog before this call; never dismantle shared HTTP/FFmpeg/SDL
+        // state beneath an owned closer while that watchdog is still waiting.
+        while (!wait_closed(250)) {}
     }
     destroy_texture();
+    if (g_sub_tex) SDL_DestroyTexture(g_sub_tex);
+    g_sub_tex = nullptr;
     for (AVFrame*& f : g_bound) av_frame_free(&f);
     avformat_network_deinit();
 }
@@ -2662,10 +3005,18 @@ bool previous() {
     return true;
 }
 
+// What suspend_video() closed, to be opened again by resume_video().
+bool g_suspended = false;
+Source g_suspended_src;
+int g_suspended_audio = -1;
+bool g_suspended_paused = false;
+
 void close() {
+    g_suspended = false;
     save_net_rate();
     auto s = std::move(g_s);
     g_s.reset();
+    if (s) session_stage(*s, "close: requested");
     // Nothing draws the video texture from here on: without it, the decoder's frames it drew from
     // can go.
     if (g_bound[0] && g_bound[0]->buf[0]) destroy_texture();
@@ -2675,26 +3026,28 @@ void close() {
         if (s->src.on_stop) s->src.on_stop(s->last_clock, false);
     }
     s->abort = true;
+    session_stage(*s, "close: reset audio begin");
     audio::stream_reset(0);
     audio::stream_pause(true);
+    session_stage(*s, "close: reset audio complete");
     g_closers++;
     std::thread([s]() mutable {
-        cpu::ThreadTag tag("closing");
-        teardown(s);
-        s.reset();
+        {
+            cpu::ThreadTag tag("closing");
+            teardown(s);
+            s.reset();
+        }  // retire the CPU registry entry before publishing cleanup completion
         g_closers--;
     }).detach();
 }
 
-// What suspend_video() closed, to be opened again by resume_video().
-bool g_suspended = false;
-Source g_suspended_src;
-int g_suspended_audio = -1;
-bool g_suspended_paused = false;
-
 bool suspend_video() {
     g_suspended = false;
-    if (!g_s || !g_s->has_video || !active()) return false;
+    if (!g_s || !active()) return false;
+    // One that is still opening has no picture yet (has_video is false), but it has threads in the network, which must not be
+    // left there as the console takes the app out of the front: it is closed and opened again when the app is back. Music
+    // and radio that are playing go on.
+    if (!g_s->has_video && g_s->state != OPENING) return false;
     Session& s = *g_s;
     g_suspended_src = s.original;
     g_suspended_src.audio_language = chosen_language(s);
@@ -3053,8 +3406,12 @@ int subtitle_track() {
     if (!g_s) return -1;
     std::lock_guard<std::mutex> lk(g_s->sub_m);
     if (g_s->sub_external >= 0) return 1000 + g_s->sub_external;
+    if (g_s->sub_disc_id >= 0) return 2000 + g_s->sub_disc_id - 0x20;
     return g_s->sub_stream;
 }
+
+// How far back subtitles turned on look for the line showing now: DVD lines last a few seconds.
+constexpr int SUBTITLE_LEAD_MS = 6000;
 
 void set_subtitle_track(int index) {
     if (!g_s || !g_s->started) return;
@@ -3075,9 +3432,25 @@ void set_subtitle_track(int index) {
     std::unique_lock<std::mutex> subtitle_lock(s.sub_m);
     const auto generation = ++s.sub_generation;
     s.subs.clear();
+    clear_image_cues(s);
     s.sub_external = -1;
     s.sub_stream = -1;
+    s.sub_disc_id = -1;
+    if (s.sdec) avcodec_free_context(&s.sdec);
     if (index < 0) return;
+    if (index >= 2000) {  // a disc's: its stream may not be there yet (it comes with its first picture)
+        s.sub_disc_id = 0x20 + index - 2000;
+        AVFormatContext* f0 = s.in[0].fmt;
+        for (unsigned i = 0; f0 && i < f0->nb_streams; i++)
+            if (f0->streams[i]->id == s.sub_disc_id && f0->streams[i]->codecpar->codec_type == AVMEDIA_TYPE_SUBTITLE) {
+                open_subtitle_decoder(s, f0, (int)i);
+                break;
+            }
+        subtitle_lock.unlock();
+        s.seek_lead_ms = SUBTITLE_LEAD_MS;
+        if (s.seekable) seek_at(position(), false);  // back to the line showing now
+        return;
+    }
     if (index >= 1000) {
         size_t i = index - 1000;
         if (i >= s.src.external_subs.size()) return;
@@ -3090,20 +3463,9 @@ void set_subtitle_track(int index) {
     // back slightly to pick up the current line.
     AVFormatContext* f0 = s.in[0].fmt;
     if (!f0 || index >= (int)f0->nb_streams) return;
-    if (s.sdec) avcodec_free_context(&s.sdec);
-    AVStream* st = f0->streams[index];
-    const AVCodec* c = avcodec_find_decoder(st->codecpar->codec_id);
-    if (!c) return;
-    s.sdec = avcodec_alloc_context3(c);
-    avcodec_parameters_to_context(s.sdec, st->codecpar);
-    s.sdec->pkt_timebase = st->time_base;
-    if (avcodec_open2(s.sdec, c, nullptr) < 0) {
-        avcodec_free_context(&s.sdec);
-        return;
-    }
-    f0->streams[index]->discard = AVDISCARD_DEFAULT;
-    s.sub_stream = index;
+    if (!open_subtitle_decoder(s, f0, index)) return;
     subtitle_lock.unlock();
+    s.seek_lead_ms = SUBTITLE_LEAD_MS;
     if (s.seekable) seek_at(position(), false);
 }
 
@@ -3112,6 +3474,51 @@ std::string subtitle_text() {
     std::lock_guard<std::mutex> lk(g_s->sub_m);
     if (g_s->sub_stream < 0 && g_s->sub_external < 0) return "";
     return g_s->subs.at(position());
+}
+
+
+bool subtitle_image(SubtitleImage& out) {
+    if (!g_s) return false;
+    const double t = position();
+    std::lock_guard<std::mutex> lk(g_s->sub_m);
+    if (g_s->sub_stream < 0) return false;
+    const Session::ImageCue* cue = nullptr;
+    for (const Session::ImageCue& c : g_s->image_cues)
+        if (c.start <= t && t < c.end && (!cue || c.start >= cue->start)) cue = &c;
+    if (!cue) return false;
+    if (cue->serial != g_sub_shown || !g_sub_tex) {
+        if (!g_sub_tex || cue->w > g_sub_tex_w || cue->h > g_sub_tex_h) {
+            if (g_sub_tex) SDL_DestroyTexture(g_sub_tex);
+            g_sub_tex_w = std::max(cue->w, std::max(g_sub_tex_w, 720));
+            g_sub_tex_h = std::max(cue->h, std::max(g_sub_tex_h, 160));
+            g_sub_tex = SDL_CreateTexture(gfx::renderer(), SDL_PIXELFORMAT_RGBA32, SDL_TEXTUREACCESS_STREAMING, g_sub_tex_w,
+                                          g_sub_tex_h);
+            if (!g_sub_tex) return false;
+            SDL_SetTextureBlendMode(g_sub_tex, SDL_BLENDMODE_BLEND);
+        }
+        SDL_Rect r{0, 0, cue->w, cue->h};
+        SDL_UpdateTexture(g_sub_tex, &r, cue->rgba.data(), cue->w * 4);
+        g_sub_shown = cue->serial;
+    }
+    out.tex = g_sub_tex;
+    out.rect = SDL_Rect{cue->x, cue->y, cue->w, cue->h};
+    out.u = (float)cue->w / g_sub_tex_w;
+    out.v = (float)cue->h / g_sub_tex_h;
+    out.frame_w = g_tex_w > 0 ? g_tex_w : 720;
+    out.frame_h = g_tex_h > 0 ? g_tex_h : 480;
+    return true;
+}
+
+std::vector<double> chapters() {
+    if (!g_s) return {};
+    std::lock_guard<std::mutex> lk(g_s->meta_m);
+    return g_s->chapters;
+}
+
+std::vector<std::string> chapter_titles() {
+    if (!g_s) return {};
+    std::lock_guard<std::mutex> lk(g_s->meta_m);
+    return g_s->chapter_titles;
 }
 
 void mark_downloads(Session& s) {
@@ -3194,6 +3601,10 @@ void playback_stats(Session& s, double t, int st) {
                     p.shown ? p.show_time * 1e3 / p.shown : 0.0, p.show_max * 1e3, rest.c_str());
     else
         log_message(LOG_OK, "Player", "Playback: %.0f s of sound; %s", t - p.since, rest.c_str());
+    if (p.native_binds)
+        log_message(LOG_DEBUG, "VideoBind", "%u binds: renderer flush %.2f ms (max %.2f), bind incl GPU wait %.2f ms (max %.2f)",
+                    p.native_binds, p.flush_time * 1e3 / p.native_binds, p.flush_max * 1e3,
+                    p.bind_time * 1e3 / p.native_binds, p.bind_max * 1e3);
     p = {};
     p.since = p.last_update = t;
     mark_downloads(s);
@@ -3217,7 +3628,9 @@ void update() {
     double t = now();
     if (st == PLAYING && s.stats_last > 0) s.stats_played += std::min(0.5, t - s.stats_last);  // time played, for the activity page
     s.stats_last = t;
-    if (st == OPENING && t - s.created > 60 && !s.abort) {
+    // A station that does not answer says so after 25 s (a video, which may be a long start on a slow link, gets 60).
+    const double open_limit = s.src.live && s.src.service == "radio" ? 25 : 60;
+    if (st == OPENING && t - s.created > open_limit && !s.abort) {
         s.abort = true;  // FFmpeg's interrupt callback ends whatever the opener is waiting for
         set_error(s, tr(STEP_TIMEOUTS[std::clamp((int)s.step, 0, 3)]));
         return;
@@ -3456,12 +3869,18 @@ void update() {
         if (show) {
             if (!s.has_audio && g_shown_gen != s.gen && st == PLAYING) start_wall(s, show->pts);
             double start = now();
-            bool bound = upload_frame(*show);
+            FrameUploadTiming timing;
+            bool bound = upload_frame(*show, &timing);
             double took = now() - start;
             s.stats.shown++;
             s.stats.bound += bound;
             s.stats.show_time += took;
             s.stats.show_max = std::max(s.stats.show_max, took);
+            s.stats.flush_time += timing.flush_seconds;
+            s.stats.flush_max = std::max(s.stats.flush_max, timing.flush_seconds);
+            s.stats.bind_time += timing.bind_seconds;
+            s.stats.bind_max = std::max(s.stats.bind_max, timing.bind_seconds);
+            s.stats.native_binds += timing.native_binds;
             std::lock_guard<std::mutex> lk(s.fm);
             recycle(s, std::move(show));
         }

@@ -13,6 +13,7 @@
 ![Languages: 11](https://img.shields.io/badge/languages-11-blue)
 [![License: PolyForm Noncommercial](https://img.shields.io/badge/license-PolyForm%20NC%201.0.0-orange)](LICENSE.md)
 [![Ko-fi](https://img.shields.io/badge/support-Ko--fi-ff5e5b?logo=ko-fi&logoColor=white)](https://ko-fi.com/ubecatstudio)
+[![PayPal](https://img.shields.io/badge/support-PayPal-003087?logo=paypal&logoColor=white)](https://www.paypal.me/katsupop)
 
 [**Website**](https://roastedd.github.io/CoffeeFlix/) ·
 [**Download**](https://github.com/Roastedd/CoffeeFlix/releases/latest) ·
@@ -61,13 +62,15 @@ CoffeeFlix is free. If you enjoy it, you can [buy me a coffee on Ko-fi](https://
 
 | | |
 | --- | --- |
-| ▶️ **YouTube** | No sign-in needed. Subscriptions live on your SD card, and so does the *For you* feed, which learns from what you watch without sending anything anywhere. You get channel pages (videos, Shorts, live, playlists), search, *Watch later*, history, captions and [SponsorBlock](https://sponsor.ajay.app) skipping. Pick 360p to 1080p from the player; 720p is the default. Videos with dubbed audio play in their original language, and the player lists the dubs if you'd rather hear one. |
+| ▶️ **YouTube** | No sign-in needed. Subscriptions live on your SD card, and so does the *For you* feed, which learns from what you watch without sending anything anywhere. You get channel pages (videos, Shorts, live, playlists), search, *Watch later*, history, captions and [SponsorBlock](https://sponsor.ajay.app) skipping. Chapters show on the seek bar and in a list, an *Up next* panel sits beside the video, comment times are tappable, and a search page keeps your history (forget one search with Y, or clear them all). Pick 360p to 1080p from the player; 720p is the default. Videos with dubbed audio play in their original language, and the player lists the dubs if you'd rather hear one. |
 | 🎞️ **Jellyfin** | Sign in with Quick Connect or a password. Continue watching, next up, seasons and episodes, server subtitles, and your progress syncs back to the server. When an episode ends, the next one starts after a countdown you can cancel (and YouTube can do the same with its suggested video). |
-| 🎮 **Twitch** | Live channels, search and a follow list, at the quality you choose. |
-| 📻 **Radio** | The 40,000+ stations of radio-browser.info, by country or genre, with the song that's playing. |
+| 🎮 **Twitch** | Sign in with a code from your phone, see the channels you follow, and watch live channels and past broadcasts at the quality you choose. Chat has emotes and its own on-screen keyboard. |
+| 📻 **Radio** | The 40,000+ stations of radio-browser.info, by country or genre, with the song that's playing. Keep favorites with a heart, add your own station by its stream address, and find what you played lately. BBC local radio and UK stations play too. |
 | 🎙️ **Podcasts** | Search Apple's directory, subscribe, and pick up episodes where you left off. |
 | 🎵 **Navidrome** and other Subsonic servers | Your own music library, with cover art. |
-| 🗂️ **Your own files** | Videos (with `.srt` subtitles), music, photos, and comics and books (CBZ, EPUB) from the SD card, from a Windows, Mac or NAS share (SMB), or from a DLNA server such as Plex, which it finds on its own. Photos open fast, even 24-megapixel ones, and play as a slideshow with music that follows the people in the picture. You can also send files to the SD card from your phone or computer over Wi-Fi (*My Media > Receive files*). |
+| 🗂️ **Your own files** | Videos (with `.srt` subtitles), music, photos, and comics and books (CBZ, EPUB) from the SD card, from a Windows, Mac or NAS share (SMB), or from a DLNA server such as Plex, which it finds on its own. Photos open fast, even 24-megapixel ones, and play as a slideshow with music that follows the people in the picture. You can also send files to the SD card from your phone or computer over Wi-Fi (*My Media > Receive files*), and move files and folders around in *My Media*. Many more file types play, such as Windows Media, old phone videos, Flash video and RealMedia. |
+| 📀 **DVDs you own** | Play your own disc images (`.iso`, including split images) and `VIDEO_TS` folders from *My Media*, with a title picker, chapters, subtitles and the audio language you choose. Copy-protected discs aren't played. |
+| 🕹️ **Your Wii U games** | A Games section with your installed games and their pictures, a *Recently played* row on Home, and games start straight from CoffeeFlix. |
 | 👥 **Profiles and Kids profiles** | Everyone gets their own picture, history and settings. A Kids profile only shows the channels you pick, a grown-ups' code (PIN or button combination) gets you out, and screen time limits can differ on school days and weekends. |
 | ✨ **Make it yours** | Choose the page CoffeeFlix opens on, hide the sections you don't use, a greeting and a birthday surprise, quiet sounds with their own volume, and a sleep timer that fades the sound out. |
 | 📱 **GamePad as a remote** | Browse on both screens, then control playback from the GamePad while the video plays on the TV. |
@@ -130,7 +133,7 @@ ffmpeg -i input.mkv -map 0 -c:v libx264 -profile:v high -level 4.0 -pix_fmt yuv4
   -preset medium -crf 21 -vf "scale=-2:720" -c:a aac -b:a 192k -c:s copy output.mkv
 ```
 
-Audio can be MP3, AAC, FLAC, Vorbis, Opus, ALAC, WavPack, WAV or AC-3 (surround is mixed down to stereo). Subtitles can be embedded SRT, ASS, WebVTT or mov_text, or an `.srt` file next to the video. Jellyfin plays what the Wii U can handle directly and has the server convert the rest.
+Audio can be MP3, AAC, FLAC, Vorbis, Opus, ALAC, WavPack, WAV, AC-3, Windows Media Audio, AIFF or Monkey's Audio (surround is mixed down to stereo). Subtitles can be embedded SRT, ASS, WebVTT or mov_text, or an `.srt` file next to the video. Jellyfin plays what the Wii U can handle directly and has the server convert the rest.
 
 If a video stutters, lower the quality from the player. 60 fps video is off by default because it's twice the work for the console; YouTube only has 30 fps versions of 60 fps videos up to 480p.
 
@@ -171,7 +174,7 @@ The interface text is English in the code, wrapped in `tr("...")`, and each lang
 
 ## Support
 
-CoffeeFlix is free and made in my spare time. If it's become part of your Wii U setup and you'd like to say thanks, you can [support it on Ko-fi](https://ko-fi.com/ubecatstudio). Bug reports and ideas in the [issues](https://github.com/Roastedd/CoffeeFlix/issues) help just as much.
+CoffeeFlix is free and made in my spare time. If it's become part of your Wii U setup and you'd like to say thanks, you can [support it on Ko-fi](https://ko-fi.com/ubecatstudio) or [chip in via PayPal](https://www.paypal.me/katsupop). Bug reports and ideas in the [issues](https://github.com/Roastedd/CoffeeFlix/issues) help just as much.
 
 ## License
 

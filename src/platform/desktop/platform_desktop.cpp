@@ -367,6 +367,7 @@ void poll(RawInput& raw) {
 
 const char* name() { return "Desktop"; }
 bool last_input_was_pad() { return true; }
+bool last_input_was_wiimote() { return util::env_or("COFFEEFLIX_WIIMOTE", "") == "1"; }
 bool is_wiiu() { return false; }
 bool is_android() { return false; }
 bool is_phone() { return util::env_or("COFFEEFLIX_PHONE", "") == "1"; }
@@ -420,6 +421,8 @@ void tune_socket(int) {}
 void attach_video_frames(AVCodecContext*) {}
 void detach_video_frames(AVCodecContext*) {}
 bool show_video_frame(SDL_Texture*, const AVFrame*) { return false; }
+bool has_video_yuv_matrix() { return false; }
+bool set_video_yuv_matrix(SDL_Texture*, const float*) { return false; }
 void video_frame_cpu_read(const AVFrame*) {}
 void rumble(float) {}
 // Only to see the GamePad lab's screen on a desktop (COFFEEFLIX_PAD_LAB=1); nothing acts on it here.
@@ -434,8 +437,10 @@ namespace {
 SDL_Texture* g_pad_texture = nullptr;
 }
 void set_pad_texture(SDL_Texture* texture) { g_pad_texture = texture; }
+void set_pad_keyboard(bool) {}
 void draw_pad_preview(SDL_Renderer* renderer) {
     if (!g_pad_texture) return;
+    if (const char* preview = getenv("COFFEEFLIX_PAD_PREVIEW"); preview && !strcmp(preview, "none")) return;
     if (getenv("COFFEEFLIX_PAD_FULL")) {  // the whole window is the GamePad's: to look at its layout at full size
         SDL_RenderCopy(renderer, g_pad_texture, nullptr, nullptr);
         return;
@@ -531,6 +536,9 @@ uint64_t thread_cpu_ns(void* thread) {
     return (info.user_time.seconds + info.system_time.seconds) * 1000000000ull +
            (info.user_time.microseconds + info.system_time.microseconds) * 1000ull;
 }
+
+size_t describe_gpu(char*, size_t) { return 0; }
+void allow_gpu_probe(bool) {}
 
 void set_thread_name(const char* name) { pthread_setname_np(name); }
 #else

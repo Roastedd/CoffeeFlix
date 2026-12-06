@@ -36,6 +36,7 @@ std::vector<Game> cached();
 std::vector<Recent> recent(size_t max = 12);
 std::string boot_tv_image(const Game& game);
 Result scan(const std::shared_ptr<Progress>& progress, bool full = false);
-void launch(const Game& game, int option);
+// `by_path`: ask the launcher for the title's folder (as the console's own menu does) and not for its title id: for trying.
+void launch(const Game& game, int option, bool by_path = false);
 
 }

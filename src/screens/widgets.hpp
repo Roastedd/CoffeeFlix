@@ -25,6 +25,7 @@ struct CardInfo {
     std::string title, subtitle;
     std::string badge;           // e.g. duration "12:34" (bottom right of the image)
     int icon = 0;                // placeholder icon when there is no image
+    bool cache_image = false;    // the picture is a small logo from a site: kept on the card (images::CACHE)
     float progress = -1;         // resume bar 0..1
     bool live = false;           // red LIVE badge
     bool favorite = false;
@@ -135,6 +136,7 @@ std::unique_ptr<app::Screen> make_media_folder(const std::string& path, const st
 std::unique_ptr<app::Screen> make_reader(const std::string& path);
 std::unique_ptr<app::Screen> make_licenses();
 std::unique_ptr<app::Screen> make_gamepad_lab();  // Settings, developers on the Wii U
+std::unique_ptr<app::Screen> make_stability_lab();  // Settings, developers
 std::unique_ptr<app::Screen> make_update();
 std::unique_ptr<app::Screen> smb_browser_screen();
 std::unique_ptr<app::Screen> dlna_servers_screen();

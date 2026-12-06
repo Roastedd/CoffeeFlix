@@ -31,6 +31,14 @@ int g_remote_sound = 0;           // 0 the TV, 1 the GamePad, 2 both (while a vi
 bool g_sleeping = false;
 SDL_Texture* g_target = nullptr;  // the GamePad's own picture in the remote view
 bool g_scene = false;             // it is the GamePad's now (and the platform was told)
+RenderStats g_render_stats;
+RenderStats g_reported_stats;
+double g_report_at = 0;
+uint64_t g_target_changes_at_init = 0;
+
+void set_target(SDL_Texture* target, bool deferred = false) {
+    gfx::set_target(target, deferred);
+}
 
 // Settings > Sound plays on: 0 the TV and the GamePad, 1 the TV, 2 the GamePad.
 constexpr const char* SOUND_KEY = "sound_output";
@@ -66,10 +74,15 @@ void drop_target() {
     g_target = nullptr;
 }
 
-bool remote_view() { return g_view == VIEW_HYBRID && g_playback_screen; }
+// The GamePad in hand: the last button or stick was the GamePad's, and it is there (VPADRead's -2: no GamePad, switched
+// off). Someone watching with a Pro Controller looks at the TV, so the controls go there.
+bool pad_in_hand() { return platform::last_input_was_pad() && platform::pad_status().read_error != -2; }
+bool remote_view() { return g_view == VIEW_HYBRID && g_playback_screen && pad_in_hand(); }
 const char* view_name(View v) {
     return v == VIEW_HYBRID ? "Default" : v == VIEW_TV_ONLY ? "TV only" : "Mirror";
 }
+
+bool g_pad_keyboard = false;  // the keyboard is on the GamePad's own picture only
 
 void prepare_scene() {
     if (!available()) return;
@@ -79,10 +92,18 @@ void prepare_scene() {
     if (remote && !g_target) make_target();
     // Reuse the texture across hybrid transitions; release it for explicit non-remote modes.
     if (!remote && g_target && g_view != VIEW_HYBRID) drop_target();
-    const bool scene = remote && g_target && !keyboard;
+    // A keyboard opened from the GamePad remote (a search while the video plays) is drawn over the GamePad's
+    // picture only: the TV keeps the video.
+    const bool scene = remote && g_target;
     if (scene != g_scene) {
         g_scene = scene;
         platform::set_pad_texture(scene ? g_target : nullptr);
+    }
+    const bool pad_keyboard = scene && keyboard;
+    if (pad_keyboard != g_pad_keyboard) {
+        g_pad_keyboard = pad_keyboard;
+        platform::set_pad_keyboard(pad_keyboard);
+        if (pad_keyboard) log_message(LOG_OK, "Pad", "Keyboard on the GamePad only; the TV keeps the video");
     }
 }
 
@@ -216,6 +237,8 @@ void init(SDL_Renderer* renderer) {
     g_view = VIEW_HYBRID;
     g_playback_screen = g_tv_scene = g_sleeping = g_suspended = false;
     g_remote_sound = 0;
+    g_render_stats = {}; g_reported_stats = {}; g_report_at = 0;
+    g_target_changes_at_init = gfx::target_changes();
 }
 
 void shutdown() {
@@ -227,6 +250,7 @@ bool pad_scene() { return g_scene; }
 void begin_frame(bool playback_screen) {
     g_playback_screen = playback_screen;
     prepare_scene();
+    if (g_scene) ++g_render_stats.scenes;
 }
 void set_tv_scene(bool on) {
     if (on != g_tv_scene)
@@ -235,19 +259,30 @@ void set_tv_scene(bool on) {
     g_tv_scene = on;
 }
 
-PadPass::PadPass(bool on) : on_(on && g_target) {
-    if (on_) gfx::set_target(g_target);
+PadPass::PadPass(bool on, bool deferred) : on_(on && g_target) {
+    if (on_) set_target(g_target, deferred);
 }
 PadPass::~PadPass() {
-    if (on_) gfx::set_target(nullptr);
+    if (on_) set_target(nullptr);
 }
 
-void clear_pad_scene() {
+void clear_pad_scene(bool opaque_redraw) {
     if (!g_target) return;
-    gfx::set_target(g_target);
+    if (opaque_redraw && g_scene && g_tv_scene && !g_sleeping) {
+        ++g_render_stats.clear_skips;
+        return;
+    }
+    ++g_render_stats.clears;
+    set_target(g_target);
     SDL_SetRenderDrawColor(g_renderer, 0, 0, 0, 255);
     SDL_RenderClear(g_renderer);
-    gfx::set_target(nullptr);
+    set_target(nullptr);
+}
+
+RenderStats render_stats() {
+    auto stats = g_render_stats;
+    stats.target_switches = gfx::target_changes() - g_target_changes_at_init;
+    return stats;
 }
 
 void update() {
@@ -277,6 +312,18 @@ void update() {
         o.tv_sound = tv_only || sound != 2;
     }
     platform::set_pad_outputs(o);
+    const double now = util::now_seconds();
+    if (g_report_at <= 0) g_report_at = now;
+    if (now - g_report_at >= 10) {
+        const auto stats = render_stats();
+        if (player::active() && stats.scenes != g_reported_stats.scenes)
+            log_message(LOG_DEBUG, "PadRender", "%llu scenes: %llu clears, %llu opaque redraws, %llu target switches (view %s)",
+                        (unsigned long long)(stats.scenes - g_reported_stats.scenes),
+                        (unsigned long long)(stats.clears - g_reported_stats.clears),
+                        (unsigned long long)(stats.clear_skips - g_reported_stats.clear_skips),
+                        (unsigned long long)(stats.target_switches - g_reported_stats.target_switches), view_name(g_view));
+        g_reported_stats = stats; g_report_at = now;
+    }
 }
 
 int remote_sound() { return g_remote_sound; }

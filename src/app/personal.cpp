@@ -93,6 +93,7 @@ int hidden_count() {
 void show_all() { save_hidden({}); }
 
 app::Section section_of_service(const std::string& service) {
+    if (service == "twitch" || service == "twitch_vod") return app::SEC_TWITCH;
     if (service == "youtube") return app::SEC_YOUTUBE;
     if (service == "jellyfin") return app::SEC_JELLYFIN;
     if (service == "local" || service == "smb" || service == "dlna") return app::SEC_MEDIA;
