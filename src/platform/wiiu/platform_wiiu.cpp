@@ -40,6 +40,7 @@
 #include <thread>
 
 #include "core/http.hpp"
+#include "core/pointer_filter.hpp"
 #include "core/i18n.hpp"
 #include "core/store.hpp"
 #include "core/trail.hpp"
@@ -649,6 +650,7 @@ VPADStatus g_vpad{};
 bool g_vpad_ok = false;
 KPADStatus g_kpad[4]{};
 bool g_kpad_ok[4] = {};
+pointer_filter::State g_pointer_filter[4];  // each controller's steadied pointer
 
 // Set by poll(): whose hand was last on a button or a stick, the GamePad's or another controller's.
 bool g_last_input_pad = true;
@@ -717,7 +719,10 @@ void poll(RawInput& raw) {
         } else if (kerr != KPAD_ERROR_NO_SAMPLES) {
             g_kpad_ok[ch] = false;
         }
-        if (!g_kpad_ok[ch]) continue;
+        if (!g_kpad_ok[ch]) {
+            g_pointer_filter[ch].has = false;
+            continue;
+        }
         const KPADStatus& k = g_kpad[ch];
         const uint32_t held_before_channel = raw.held;
         switch (k.extensionType) {
@@ -744,10 +749,13 @@ void poll(RawInput& raw) {
         if (k.extensionType != WPAD_EXT_PRO_CONTROLLER && k.extensionType != WPAD_EXT_CLASSIC &&
             k.extensionType != WPAD_EXT_MPLUS_CLASSIC && ((raw.held & ~held_before_channel) != 0 || k.posValid > 0))
             wiimote_active = true;
+        // Steadied even when another controller's pointer is the one used, so each is ready when it takes over.
+        float px = (k.pos.x + 1.0f) * 0.5f * 1280.0f, py = (k.pos.y + 1.0f) * 0.5f * 720.0f;
+        pointer_filter::step(g_pointer_filter[ch], k.posValid > 0, (k.hold & (WPAD_BUTTON_A | WPAD_BUTTON_B)) != 0, px, py);
         if (k.posValid > 0 && !raw.pointer) {
             raw.pointer = true;
-            raw.px = (k.pos.x + 1.0f) * 0.5f * 1280.0f;
-            raw.py = (k.pos.y + 1.0f) * 0.5f * 720.0f;
+            raw.px = px;
+            raw.py = py;
         }
     }
 

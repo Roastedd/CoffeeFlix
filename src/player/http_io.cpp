@@ -150,6 +150,7 @@ struct HttpStream {
     bool first_logged = false, speed_logged = false;
     // For the player's log (http_io_stats).
     int requests = 0, connects = 0, retries = 0, quiet_restarts = 0;
+    int refusals = 0;  // chunks the server refused for good (401, 403, 410: an expired or locked link)
     // What a request on an open connection takes: the wait for its first byte (seconds) and then
     // one connection's speed (bytes/s), averaged over the last ones (0: not measured yet); and the
     // chunks the next far-ahead request covers as a result.
@@ -659,6 +660,7 @@ void fetch(HttpStream& s, const Span& span, http::Connection& conn) {
         if (progressed) failures = 0;
         failures++;
         if (fatal || failures >= ATTEMPTS) {
+            if (status == 401 || status == 403 || status == 410) s.refusals++;
             cur.failed = true;
             cur.fatal = fatal;
             cur.failed_at = util::now_seconds();
@@ -897,6 +899,7 @@ bool http_io_stats(const AVIOContext* pb, HttpIoStats& out) {
     out.connects = s->connects;
     out.retries = s->retries;
     out.quiet_restarts = s->quiet_restarts;
+    out.refused = s->refusals > 0;
     out.request_kb = s->span * (int)(CHUNK >> 10);
     int64_t at = s->reader_at;
     for (int64_t k = at / CHUNK;; k++) {
