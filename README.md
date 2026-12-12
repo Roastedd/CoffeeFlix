@@ -21,7 +21,6 @@
 [Install](#installing) ·
 [Controls](#controls) ·
 [Formats](#formats-and-tips) ·
-[Build](#building) ·
 [Report a problem](https://github.com/Roastedd/CoffeeFlix/issues) ·
 [Support](#support)
 
@@ -55,7 +54,7 @@ CoffeeFlix is free. If you enjoy it, you can [buy me a coffee on Ko-fi](https://
 
 - [What it does](#what-it-does)
 - [Installing](#installing) · [Controls](#controls) · [Settings](#settings) · [Formats and tips](#formats-and-tips)
-- [Building](#building) · [Translations](#translations)
+- [Translations](#translations)
 - [Support](#support) · [License](#license) · [Credits](#credits)
 
 ## What it does
@@ -141,34 +140,7 @@ If the Wii U's hardware decoder gives no picture, the player switches to a safer
 
 **If something goes wrong**, CoffeeFlix writes a log of every run to `sd:/wiiu/apps/coffeeflix/coffeeflix.log`, and keeps the one before as `coffeeflix-previous.log` (the one you want after a freeze). Please attach it when you report a problem.
 
-## Building
-
-GitHub Actions builds every push ([build.yml](.github/workflows/build.yml)). Pushing a numeric `v*` tag prepares a **draft** release with a source manifest and checksums. Public release requires device testing and explicit approval; see [the release process](docs/RELEASING.md).
-
-To build it yourself, Docker is enough:
-
-```bash
-tools/docker-build.sh            # the first run also builds FFmpeg-wiiu and libsmb2 into deps/
-tools/docker-build.sh DEBUG=1    # debug build
-```
-
-With devkitPro installed (`wut`, `wiiu-sdl2*`, `wiiu-curl`, `ppc-jansson`, `ppc-tinyxml2`, `ppc-giflib`, `ppc-libzip`, `ppc-libjpeg-turbo`), run `tools/build-deps.sh` once and then `make`. `WIIU_IP=192.168.x.x tools/deploy.sh` copies a build to a Wii U running an FTP server.
-
-FFmpeg-wiiu is patched during the build; the patches are in [tools/patches](tools/patches).
-
-### Choosing a developer build
-
-A developer update server can offer multiple local checkouts at once:
-
-```bash
-tools/dev-update.sh --no-build --also-project /path/to/another/checkout
-```
-
-With Developer updates enabled, **Settings > Updates > Build to install** lists the signed builds offered by that server. Select a build, download it, then choose **Install and close**. Cancel a pending download or staged installation before selecting another build. Automatic updates only update the current build variant; they do not switch variants.
-
-Each checkout identifies its variant in `src/core/build_variant.hpp`. Build each checkout before offering it. Older clients receive the server's primary build once, gaining the chooser after installation. The installed application still occupies one Wii U slot.
-
-### Translations
+## Translations
 
 The interface text is English in the code, wrapped in `tr("...")`, and each language has a file in [content/lang](content/lang) that maps it to that language. `tools/i18n.py` shows what each language is missing and catches mistakes, and `tools/i18n.py update` adds new text to every file. Corrections from native speakers are welcome.
 
