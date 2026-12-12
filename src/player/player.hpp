@@ -135,6 +135,7 @@ struct Track {
     int index = -1;
     std::string label;
     std::string language = {};
+    bool is_default = false;  // the file marks it to be shown when nobody chose (Matroska's "default" flag)
 };
 
 void init();

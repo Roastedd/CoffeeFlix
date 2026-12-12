@@ -1961,7 +1961,8 @@ void open_session(std::shared_ptr<Session> sp) {
             AVCodecID id = st->codecpar->codec_id;
             if (id == AV_CODEC_ID_SUBRIP || id == AV_CODEC_ID_TEXT || id == AV_CODEC_ID_ASS || id == AV_CODEC_ID_SSA ||
                 id == AV_CODEC_ID_MOV_TEXT || id == AV_CODEC_ID_WEBVTT || id == AV_CODEC_ID_DVD_SUBTITLE)
-                sub_tracks.push_back(Track{(int)i, stream_label(st, (int)sub_tracks.size() + 1), stream_language(st)});
+                sub_tracks.push_back(Track{(int)i, stream_label(st, (int)sub_tracks.size() + 1), stream_language(st),
+                                           (st->disposition & AV_DISPOSITION_DEFAULT) != 0});
         }
     }
     // A disc's subtitles, as its tables list them (2000 + their number).
@@ -2121,6 +2122,11 @@ void open_session(std::shared_ptr<Session> sp) {
         const auto wanted = language_code(s.src.subtitle_language);
         for (const auto& track : s.sub_tracks) if (wanted.empty() || track.language == wanted) { subtitle = track.index; break; }
     } else if (s.src.subtitle_mode < 0 && !s.src.external_subs.empty() && s.src.subs_auto && store::get_bool("subs_default_on", true)) subtitle = 1000;
+    else if (s.src.subtitle_mode < 0 && s.src.subs_auto && store::get_bool("subs_default_on", true)) {
+        // Nothing chosen before and no subtitle file beside the video: a track the file itself marks as the default is on (a track
+        // that was ignored here had to be switched on by hand every time). A choice made earlier, even "off", still wins.
+        for (const auto& track : s.sub_tracks) if (track.is_default && track.index < 1000) { subtitle = track.index; break; }
+    }
     if (subtitle >= 2000) {  // a disc's: opened when its stream turns up (or now, when it is there)
         std::lock_guard<std::mutex> lk(s.sub_m);
         s.sub_disc_id = 0x20 + subtitle - 2000;
@@ -2560,6 +2566,15 @@ int64_t downloaded(Session& s) {
 bool connection_lost(const Session& s) {
     for (int i = 0; i < s.inputs; i++)
         if (s.in[i].lost) return true;
+    return false;
+}
+
+// Whether a server refused one of the downloads for good (an expired or locked link): the same address would only be refused again.
+bool link_refused(const Session& s) {
+    for (int i = 0; i < s.inputs; i++) {
+        HttpIoStats io;
+        if (s.in[i].fmt && http_io_stats(s.in[i].fmt->pb, io) && io.refused) return true;
+    }
     return false;
 }
 
@@ -3698,9 +3713,12 @@ void update() {
                     set_error(s, tr("Connection lost"));
                     return;
                 }
-                if (s.net_retries >= 1 && s.original.resolve && !s.original.service.empty() && !s.original.id.empty() &&
+                // A refusal is no blip: the same address would be refused again, so the first try is already for a new one.
+                const bool refused = link_refused(s);
+                if ((s.net_retries >= 1 || refused) && s.original.resolve && !s.original.service.empty() && !s.original.id.empty() &&
                     resolve_again_allowed(s)) {
-                    log_message(LOG_WARNING, "Player", "The link stopped working at %.1f s: asking the service for a new one", s.last_clock);
+                    log_message(LOG_WARNING, "Player", "The link stopped working at %.1f s%s: asking the service for a new one", s.last_clock,
+                                refused ? " (the server refused it)" : "");
                     Source src = s.original;
                     src.audio_language = chosen_language(s);
                     src.start = std::max(src.start, s.last_clock);

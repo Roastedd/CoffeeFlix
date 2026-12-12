@@ -537,9 +537,6 @@ uint64_t thread_cpu_ns(void* thread) {
            (info.user_time.microseconds + info.system_time.microseconds) * 1000ull;
 }
 
-size_t describe_gpu(char*, size_t) { return 0; }
-void allow_gpu_probe(bool) {}
-
 void set_thread_name(const char* name) { pthread_setname_np(name); }
 #else
 void* current_thread() {
@@ -556,6 +553,10 @@ uint64_t thread_cpu_ns(void* thread) {
 
 void set_thread_name(const char* name) { pthread_setname_np(pthread_self(), name); }
 #endif
+
+// No GPU to describe on a desktop (every desktop platform, not only macOS: the Linux build needs these to link).
+size_t describe_gpu(char*, size_t) { return 0; }
+void allow_gpu_probe(bool) {}
 
 std::string thread_clock_debug(void*) { return ""; }
 size_t thread_where(void*, char* out, size_t capacity) {

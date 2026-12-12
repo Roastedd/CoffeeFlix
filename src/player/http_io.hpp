@@ -78,6 +78,7 @@ struct HttpIoStats {
     int retries = 0;         // requests that failed and were made again
     int quiet_restarts = 0;  // requests made again because their connection went quiet
     int request_kb = 256;    // what a request far ahead of the reader covers now
+    bool refused = false;    // the server refused a request for good (an expired or locked link): asking the same address again is no use
 };
 // False for a context that isn't one of http_io_open()'s (or null).
 bool http_io_stats(const AVIOContext* pb, HttpIoStats& out);
