@@ -1,5 +1,39 @@
 {
   "schema": 1,
   "automatic": true,
-  "candidate": null
+  "candidate": {
+    "tag": "v2.6.1",
+    "manifest_sha256": "4c65a77c7cab5c5ca6b4b747fc1d0b9fd0afd18c9fcdfa480fe6b56624406638",
+    "tested_by": "Roastedd (maintainer) asked for this bug-fix release on 2026-12-12; these exact files were not installed or run on a console",
+    "tested_at": "2026-12-13T00:27:37+00:00",
+    "devices": "None for these files. Tiramisu: no device.",
+    "notes": "Bug-fix release made from public 2.6.0 plus four small changes and a README edit, no new features: (1) a subtitle track the file marks as default comes on by itself when nothing was chosen (#99); (2) the Wiimote pointer is steadied (#100); (3) when YouTube refuses a video's download (HTTP 403) the first retry asks for a new link (#108, not reproduced on the maintainer's connection, so not shown to be fixed); (4) the desktop build links on Linux (#95, no effect on the Wii U). New tests cover (1) and (2) and pass on desktop; the Wii U build compiled without warnings locally and in CI (pull request #109). The freezes in #96 are NOT addressed. Every console check is waived in writing below, on the maintainer's instruction to publish the bug fixes.",
+    "blockers": [],
+    "checks": {
+      "install_aroma": {
+        "waived": "These exact files were not installed; the source differs from public 2.6.0 by the four small changes above"
+      },
+      "install_tiramisu": {
+        "waived": "No Tiramisu device to test on; the release notes say it is untested"
+      },
+      "playback": {
+        "waived": "Not repeated on these files; the only playback changes are the subtitle default and the retry after a refused YouTube link, tested on desktop only"
+      },
+      "navigation": {
+        "waived": "Not repeated on these files; the only input change is the Wiimote pointer filter, tested on desktop only (unit test), never with a real Wiimote"
+      },
+      "settings_persistence": {
+        "waived": "Not repeated on these files; no settings or storage code changed"
+      },
+      "update_install": {
+        "waived": "Not repeated on these files; the updater is unchanged from 2.6.0"
+      },
+      "public_source_review": {
+        "waived": "The diff against 2.6.0 was reviewed by the maintainer's assistant while writing it (pull request #109); no manual review by the maintainer"
+      },
+      "preview_feedback": {
+        "waived": "There was no preview period; the reporters of #99, #100 and #108 have not tried a build with these fixes"
+      }
+    }
+  }
 }
