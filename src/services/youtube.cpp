@@ -96,6 +96,35 @@ void remember_visitor(json_t* root) {
     }
 }
 
+// The visitor id videos are started with, apart from the one the pages use. YouTube tries things out on some visitors, the same
+// ones each time: since December 2026 about one in five gets files that end after the first minute (every request past it is
+// answered 403; the addresses carry experiment 52227522). Whoever had such an id kept it, and every video stopped there. This one
+// is replaced when it turns out to be one of those; the pages' answers, which bring their own id along, can't put the old one back.
+std::string g_player_visitor;
+bool g_player_visitor_read = false;
+constexpr const char* CUT_SHORT_EXPERIMENT = "52227522";
+
+std::string player_visitor() {
+    {
+        std::lock_guard<std::mutex> lk(g_visitor_m);
+        if (!g_player_visitor_read) {
+            g_player_visitor_read = true;
+            g_player_visitor = store::get_str("yt_player_visitor", "");
+            if (g_player_visitor.empty()) g_player_visitor = store::get_str("yt_visitor", "");  // the pages' to begin with: it saves asking for one
+        }
+        return g_player_visitor;
+    }
+}
+
+void set_player_visitor(const std::string& v) {
+    std::lock_guard<std::mutex> lk(g_visitor_m);
+    g_player_visitor_read = true;
+    g_player_visitor = v;
+    store::set_str("yt_player_visitor", v);
+}
+
+std::string visitor_for(const Client& c);
+
 json_t* context(const Client& c) {
     json_t* client = json_object();
     json_object_set_new(client, "clientName", json_string(c.name));
@@ -109,12 +138,14 @@ json_t* context(const Client& c) {
     if (c.android_sdk) json_object_set_new(client, "androidSdkVersion", json_integer(c.android_sdk));
     // The app clients repeat their user agent in the context, like the real apps.
     if (&c != &WEB) json_object_set_new(client, "userAgent", json_string(c.user_agent));
-    std::string vd = visitor();
+    std::string vd = visitor_for(c);
     if (!vd.empty()) json_object_set_new(client, "visitorData", json_string(vd.c_str()));
     json_t* ctx = json_object();
     json_object_set_new(ctx, "client", client);
     return ctx;
 }
+
+std::string visitor_for(const Client& c) { return &c == &VISIONOS ? player_visitor() : visitor(); }
 
 // `token`: an access token of the signed-in account (services/yt_account).
 // `fields` (an X-Goog-FieldMask) trims the answer to what's needed: a whole player response
@@ -139,7 +170,7 @@ json::Doc call(const char* endpoint, const Client& c, json_t* body, std::string&
         {"X-YouTube-Client-Version", c.version},
         {"Origin", "https://www.youtube.com"},
     };
-    std::string vd = visitor();
+    std::string vd = visitor_for(c);
     if (!vd.empty()) headers.emplace_back("X-Goog-Visitor-Id", vd);
     if (!token.empty()) headers.emplace_back("Authorization", "Bearer " + token);
     if (fields) headers.emplace_back("X-Goog-FieldMask", fields);
@@ -166,7 +197,8 @@ json::Doc call(const char* endpoint, const Client& c, json_t* body, std::string&
         log_message(took > 1.0 ? LOG_WARNING : LOG_DEBUG, "YouTube", "%s: %zu KB of JSON parsed in %.2f s", endpoint,
                     r.body.size() / 1024, took);
     if (!doc) error = tr("Unexpected response from YouTube");
-    else remember_visitor(doc.get());
+    else if (&c != &VISIONOS) remember_visitor(doc.get());
+    else if (vd.empty()) set_player_visitor(json::str(doc.get(), {"responseContext", "visitorData"}));
     return doc;
 }
 
@@ -681,8 +713,9 @@ Details details_of(json_t* root) {
 }
 
 // `token`: as the signed-in account (services/yt_account), for what guests don't get to see.
+// `cut_short`: when given, files that would stop after a minute (see player_visitor) are not taken: it is set, and false returned.
 bool try_client(const Client& c, const std::string& id, int quality, player::Source& src, std::string& error,
-                const std::string& token = "") {
+                const std::string& token = "", bool* cut_short = nullptr) {
     const int max_height = player::quality_height(quality);
     json_t* body = json_object();
     json_object_set_new(body, "videoId", json_string(id.c_str()));
@@ -745,6 +778,15 @@ bool try_client(const Client& c, const std::string& id, int quality, player::Sou
     }
 
     std::vector<Format> adaptive = formats(json_object_get(sd, "adaptiveFormats"));
+    if (cut_short) {
+        for (const Format& f : adaptive) {
+            const size_t at = f.url.find("fexp=");
+            if (at == std::string::npos || f.url.substr(at, f.url.find('&', at) - at).find(CUT_SHORT_EXPERIMENT) == std::string::npos) continue;
+            *cut_short = true;
+            error = "the files would stop after a minute";  // for the log only
+            return false;
+        }
+    }
     const Format* best_a = pick_audio(adaptive, src);
     const int audio_rate = best_a ? best_a->average_bitrate : 0;
     const int budget = !auto_q ? 0 : src.bitrate_cap > 0 ? src.bitrate_cap : player::auto_cap();
@@ -987,6 +1029,7 @@ Results trending() {
             }
         }).detach();
     Results out;
+    bool all_came = false;
     {
         const double began = util::now_seconds();
         std::unique_lock<std::mutex> lk(shared->m);
@@ -999,11 +1042,12 @@ Results trending() {
             shared->cv.wait_for(lk, std::chrono::milliseconds(250));
         }
         shared->returned = true;
+        all_came = shared->count == N;
         out = make(shared->got, shared->done);
         if (shared->count < N)
             log_message(LOG_OK, "YouTube", "The popular shelf is made from %zu of %zu searches (the others are still on the way)", shared->count, N);
     }
-    if (!out.items.empty() && shared->count == N) {
+    if (!out.items.empty() && all_came) {
         cached = out;
         cached_region = region;
         cached_at = util::now_seconds();
@@ -1712,13 +1756,26 @@ bool resolve(const std::string& id, int quality, player::Source& src, std::strin
         // The first answer to a guest with no visitor id is "sign in to confirm you're not a bot", and it carries the id; asked
         // again with it the same client plays. A live video went on to ANDROID_VR instead, whose live segments stop after
         // about 25 seconds (the player ran out of video and stopped).
-        const int tries = c == &VISIONOS ? 2 : 1;
+        int tries = c == &VISIONOS ? 2 : 1;
         bool done = false;
+        int visitors = 0;  // ids given up
+        // The last address was refused in the middle of the video: a new one for the same visitor would be too.
+        if (c == &VISIONOS && src.link_refused) set_player_visitor("");
         for (int attempt = 0; attempt < tries && !done; attempt++) {
+            if (src.resolve_cancel && src.resolve_cancel->load()) return false;
             std::string err;
-            if (try_client(*c, id, quality, src, err)) {
+            bool cut_short = false;
+            // The fourth visitor's answer is taken as it is: a minute of the video, and then another try, is better than none.
+            if (try_client(*c, id, quality, src, err, "", c == &VISIONOS && visitors < 3 ? &cut_short : nullptr)) {
                 if (!src.live) take_segments();
                 return true;
+            }
+            if (cut_short) {
+                visitors++;
+                set_player_visitor("");
+                log_message(LOG_OK, "YouTube", "%s: these files would stop after a minute; asking as another visitor (%d)", id.c_str(), visitors);
+                tries = attempt + 3;  // one answer to get the id, one to use it
+                continue;
             }
             log_message(LOG_WARNING, "YouTube", "%s client failed for %s: %s%s", c->name, id.c_str(), err.c_str(),
                         attempt + 1 < tries ? " (asking again)" : "");

@@ -107,6 +107,8 @@ struct Source {
     // to turn an id into stream URLs (YouTube, Jellyfin, Twitch). Return false
     // and set the error message to fail playback.
     std::function<bool(Source& src, std::string& error)> resolve;
+    // The address `resolve` gave last was refused while it played: another of the same kind may be too.
+    bool link_refused = false;
     // Borrowed only during resolve(): lets a service abort network work when playback closes.
     const std::atomic<bool>* resolve_cancel = nullptr;
 

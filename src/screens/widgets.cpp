@@ -25,6 +25,7 @@ struct Prompt {
     std::string title;
     std::function<void(std::string)> done;
     double opened = 0;
+    double away_since = -1;  // since when - is held while the system keyboard is up (it closes the keyboard)
     bool password = false;
 } g_prompt;
 
@@ -412,6 +413,7 @@ void prompt_text(const std::string& title, const std::string& initial, const std
     g_prompt.title = title;
     g_prompt.done = std::move(done);
     g_prompt.opened = ui::time();
+    g_prompt.away_since = -1;
     g_prompt.password = password;
     platform::text_input_start(o);
 }
@@ -445,7 +447,26 @@ void draw_prompt() {
     const Theme& t = theme();
     float a = anim::ease_out_cubic((float)(ui::time() - g_prompt.opened) / 0.25f);
     gfx::fill_rect(Rect(0, 0, W, H), Color(4, 3, 6, (uint8_t)(200 * a)));
-    if (platform::text_input_native()) return;  // the system keyboard draws itself
+    if (platform::text_input_native()) {  // the system keyboard draws itself, on the GamePad
+        // While it is up, every press is taken by it. A keyboard nobody can see or reach (the GamePad put down or dark, a Pro Controller or
+        // a Wii Remote in hand) would lock the app: holding - for a moment always closes it. (Not B: that deletes, also held.)
+        const bool holding = ui::input().down(BTN_MINUS);
+        if (!holding) g_prompt.away_since = -1;
+        else if (g_prompt.away_since < 0) g_prompt.away_since = ui::time();
+        if (g_prompt.away_since >= 0 && ui::time() - g_prompt.away_since >= 1.2) {
+            platform::text_input_cancel();
+            platform::text_input_reset();
+            g_prompt.active = false;
+            g_prompt.done = nullptr;
+            g_prompt.away_since = -1;
+            audio::play(audio::SFX_BACK);
+            return;
+        }
+        const char* hint = tr("Hold \xE2\x88\x92 to close the keyboard");
+        const float hw = text::measure(font::label, hint);
+        text::draw(font::label, W * 0.5f - hw * 0.5f, H - 70, hint, holding ? t.text : t.text3);
+        return;
+    }
 
     Rect card(W * 0.5f - 380, 200 + (1 - a) * 30, 760, 210);
     gfx::shadow(card, 34, Color(0, 0, 0, 180));

@@ -81,6 +81,6 @@ std::vector<DiscSubtitle> dvd_io_subtitles(const AVFormatContext* fmt);
 // Gives a subtitle stream of the disc the title's colours, before its decoder is opened.
 void dvd_io_prepare_subtitle(const AVFormatContext* fmt, AVStream* st);
 // Frees a context from dvd_io_open(); anything else (and null) is ignored.
-void dvd_io_free(AVIOContext* pb);
+bool dvd_io_free(AVIOContext* pb);  // true: it was one of these, and `pb` is gone
 
 }  // namespace player

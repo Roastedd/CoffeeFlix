@@ -1,6 +1,7 @@
 #include "platform/platform.hpp"
 #include "platform/usb_storage.hpp"
 
+#include <unistd.h>
 #include <whb/proc.h>
 #include <proc_ui/procui.h>
 #include <coreinit/dynload.h>
@@ -179,6 +180,55 @@ void power_thread() {
         }
         lock.lock();
     }
+}
+
+// The system keyboard slides away for a moment after it is closed, and one asked for meanwhile never comes: the app then waited for
+// it behind the dimmed screen for good (adding a radio station asks for the name, then at once for the address; GitHub #121). So a
+// keyboard waits here until the one before has gone, is asked for again if it isn't there after a second and a half, and is given up
+// (as if cancelled) after three tries.
+TextInputOptions g_keyboard_options;
+bool g_keyboard_due = false;
+int g_keyboard_tries = 0;
+double g_keyboard_asked = 0;
+
+void show_keyboard() {
+    if (g_text_state != TEXT_ACTIVE) {
+        g_keyboard_due = false;
+        return;
+    }
+    const bool shown = SDL_IsScreenKeyboardShown(nullptr);
+    const double now = util::now_seconds();
+    if (g_keyboard_due) {
+        if (shown && now - g_keyboard_asked < 3.0) return;  // the one before, on its way out
+        g_keyboard_due = false;
+        g_keyboard_asked = now;
+        g_keyboard_tries++;
+        const TextInputOptions& opts = g_keyboard_options;  // set each time: SDL forgets them once it has asked
+        SDL_WiiUSetSWKBDInitialText(opts.initial.c_str());
+        SDL_WiiUSetSWKBDHintText(opts.hint.c_str());
+        SDL_WiiUSetSWKBDOKLabel(opts.ok_label.c_str());
+        SDL_WiiUSetSWKBDKeyboardMode(SDL_WIIU_SWKBD_KEYBOARD_MODE_FULL);
+        SDL_WiiUSetSWKBDPasswordMode(opts.password ? SDL_WIIU_SWKBD_PASSWORD_MODE_FADE : SDL_WIIU_SWKBD_PASSWORD_MODE_SHOW);
+        SDL_WiiUSetSWKBDShowWordSuggestions(opts.password || opts.url ? SDL_FALSE : SDL_TRUE);
+        SDL_WiiUSetSWKBDHighlightInitialText(SDL_TRUE);
+        SDL_StartTextInput();
+        return;
+    }
+    if (shown || g_collecting) {
+        g_keyboard_asked = now;
+        return;
+    }
+    if (now - g_keyboard_asked < 1.5) return;
+    if (g_keyboard_tries >= 3) {
+        log_message(LOG_WARNING, "Platform", "The system keyboard did not come up: giving up");
+        g_text_state = TEXT_CANCELLED;
+        SDL_StopTextInput();
+        return;
+    }
+    log_message(LOG_WARNING, "Platform", "The system keyboard is not there: asking for it again (%d)", g_keyboard_tries);
+    SDL_StopTextInput();
+    g_keyboard_due = true;
+    g_keyboard_asked = now;
 }
 
 void pump_sdl_events() {
@@ -568,6 +618,10 @@ std::string memory_summary() {
     return util::fmt("%u KB in use of %u KB taken from the system, %u KB free in it", (unsigned)m.uordblks / 1024, (unsigned)m.arena / 1024,
                      (unsigned)m.fordblks / 1024);
 }
+void end_process(int code) {
+    std::fflush(nullptr);
+    _exit(code);  // what exit() ends with (the runtime gives its things back), without the destructors it runs first
+}
 void terminate_now(int code) {
     _Exit(code);
     for (;;) OSSleepTicks(OSMillisecondsToTicks(1000));  // _Exit doesn't return; this tells the compiler too
@@ -768,7 +822,12 @@ void poll(RawInput& raw) {
 
     // Pumping SDL also runs the swkbd state machine (text arrives as events).
     pump_sdl_events();
-    if (keyboard_open) raw = RawInput();  // the keyboard owns the controllers
+    show_keyboard();
+    if (keyboard_open) {  // the keyboard owns the controllers, but for -, which it has no use for: held, it closes the keyboard (screens/widgets.cpp)
+        const uint32_t minus = raw.held & bit(BTN_MINUS);
+        raw = RawInput();
+        raw.held = minus;
+    }
 
     if (g_rumble_left > 0) {
         g_rumble_left -= 1.0f / 60.0f;
@@ -971,15 +1030,12 @@ void keep_awake(Awake level) {
 void text_input_start(const TextInputOptions& opts) {
     g_text = opts.initial;
     g_collecting = false;
-    SDL_WiiUSetSWKBDInitialText(opts.initial.c_str());
-    SDL_WiiUSetSWKBDHintText(opts.hint.c_str());
-    SDL_WiiUSetSWKBDOKLabel(opts.ok_label.c_str());
-    SDL_WiiUSetSWKBDKeyboardMode(SDL_WIIU_SWKBD_KEYBOARD_MODE_FULL);
-    SDL_WiiUSetSWKBDPasswordMode(opts.password ? SDL_WIIU_SWKBD_PASSWORD_MODE_FADE : SDL_WIIU_SWKBD_PASSWORD_MODE_SHOW);
-    SDL_WiiUSetSWKBDShowWordSuggestions(opts.password || opts.url ? SDL_FALSE : SDL_TRUE);
-    SDL_WiiUSetSWKBDHighlightInitialText(SDL_TRUE);
+    g_keyboard_options = opts;
     g_text_state = TEXT_ACTIVE;
-    SDL_StartTextInput();
+    g_keyboard_due = true;  // show_keyboard() asks for it once the last one has gone
+    g_keyboard_tries = 0;
+    g_keyboard_asked = util::now_seconds();
+    if (!SDL_IsScreenKeyboardShown(nullptr)) show_keyboard();
 }
 
 TextInputState text_input_state() { return g_text_state; }

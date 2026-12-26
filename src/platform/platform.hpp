@@ -40,6 +40,9 @@ void set_lifecycle(const Lifecycle& handlers);
 
 // Ends the process at once, without cleaning up: for when closing is stuck.
 [[noreturn]] void terminate_now(int code);
+// The end of a run that closed everything itself. Like returning from main(), but without destroying the global objects: a thread that is
+// still about (a request that hasn't noticed it is cancelled) would go on using them, and that crashed the app on its way out.
+void end_process(int code);
 // For the thread that ends a stuck process: a priority above the main thread's, so a spinning
 // thread can't keep it from running. Nothing on a desktop.
 void raise_thread_priority();

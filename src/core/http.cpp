@@ -3,6 +3,8 @@
 #include <curl/curl.h>
 
 #include <algorithm>
+#include <thread>
+#include <chrono>
 #include <atomic>
 #include <cctype>
 #include <cstdlib>
@@ -114,6 +116,13 @@ std::mutex g_share_m[CURL_LOCK_DATA_LAST];
 void share_lock(CURL*, curl_lock_data data, curl_lock_access, void*) { g_share_m[data].lock(); }
 void share_unlock(CURL*, curl_lock_data data, void*) { g_share_m[data].unlock(); }
 
+// Requests on the way, for shutdown(): some are made by threads nobody waits for (YouTube's popular searches).
+std::atomic<int> g_in_flight{0};
+struct InFlight {
+    InFlight() { g_in_flight++; }
+    ~InFlight() { g_in_flight--; }
+};
+
 // Pool of easy handles so keep-alive connections (and their TLS sessions) are
 // reused across requests: a TLS handshake costs a lot on Espresso. (No
 // thread_local: the Wii U's RPX format doesn't support TLS relocations.)
@@ -200,6 +209,10 @@ void init(const std::string& ca_bundle_path, void (*socket_setup)(int fd)) {
 }
 
 void shutdown() {
+    // Cancelled by now, they end within half a second or so. One that doesn't (a name lookup can't be interrupted) still uses all
+    // of this: then it is left as it is, for the end of the process, rather than taken away from under it.
+    for (int i = 0; i < 100 && g_in_flight > 0; i++) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    if (g_in_flight > 0) return;
     {
         std::lock_guard<std::mutex> lk(g_pool_m);
         for (const Pooled& p : g_pool) curl_easy_cleanup(p.handle);
@@ -237,6 +250,7 @@ double retry_after(const Response& response, int64_t unix_now) {
 }
 
 Response perform(const Request& req) {
+    const InFlight in_flight;
     Response resp;
     if (g_paused) {
         resp.error = "Network paused";

@@ -132,11 +132,12 @@ AVIOContext* vob_io_open(const std::string& path, const std::atomic<bool>* abort
     return pb;
 }
 
-void vob_io_free(AVIOContext* pb) {
-    if (!pb || pb->read_packet != read_packet) return;
+bool vob_io_free(AVIOContext* pb) {
+    if (!pb || pb->read_packet != read_packet) return false;
     delete (VobStream*)pb->opaque;
     av_freep(&pb->buffer);  // FFmpeg may have replaced the original buffer
     avio_context_free(&pb);
+    return true;
 }
 
 }  // namespace player

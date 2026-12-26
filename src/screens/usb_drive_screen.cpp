@@ -158,7 +158,7 @@ private:
                 if (!usbdrive::probe(step, choose)) {
                     f.unsure = usbdrive::unsure_devices();
                     f.error = !f.unsure.empty() ? tr("A USB device doesn't say whether it is a DVD drive. If it is, choose it below.")
-                                                : tr("Plug the drive into the console, put a disc in, and look again.");
+                                                : tr("Plug the drive into the console, put a DVD or a data disc in, and look again. Music CDs can't be played.");
                     return f;
                 }
                 f.volume = player::dvd_volume_name(player::DVD_DRIVE_PATH);

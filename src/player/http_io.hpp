@@ -26,7 +26,7 @@ AVIOContext* http_io_open(const std::string& url, const std::vector<std::pair<st
                           const std::atomic<bool>* abort, bool audio_track, std::string& error,
                           bool* no_ranges = nullptr, const std::string& direct_hint = "");
 // Frees a context from http_io_open(); anything else (and null) is ignored.
-void http_io_free(AVIOContext* pb);
+bool http_io_free(AVIOContext* pb);  // true: it was one of these, and `pb` is gone
 // Demux-thread only: discard bytes suspected of corruption so a retry fetches fresh data.
 void http_io_discard(AVIOContext* pb);
 // Bytes all downloads received so far, and for how long at least one was running: a read-ahead

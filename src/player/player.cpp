@@ -304,7 +304,7 @@ struct Session {
     double duration = 0;
     bool seekable = true;
     bool live = false;
-    bool has_video = false, has_audio = false;
+    std::atomic<bool> has_video{false}, has_audio{false};  // set by the opener while the main thread looks
     int vw = 0, vh = 0;
     Orientation orient;  // rotation and pixel shape of the video, set with vw/vh
     float fps = 0;
@@ -576,11 +576,10 @@ void clear_image_cues(Session& s) {
 }
 
 // Frees custom I/O (smb://, chunked http, DVD title files) that avformat_close_input() leaves.
+// Each says whether the context was one of its own. The first to say so has freed it: asking the others too read it after that (and could have
+// freed the next video's, had its context been given the same address meanwhile).
 void free_custom_io(AVIOContext* pb) {
-    smb_io_free(pb);
-    http_io_free(pb);
-    vob_io_free(pb);
-    dvd_io_free(pb);
+    (void)(smb_io_free(pb) || http_io_free(pb) || vob_io_free(pb) || dvd_io_free(pb));
 }
 
 void close_input(AVFormatContext** fmt) {
@@ -1909,6 +1908,7 @@ void open_session(std::shared_ptr<Session> sp) {
             return;
         }
         resolved.resolve = nullptr;
+        resolved.link_refused = false;
         {
             std::lock_guard<std::mutex> lk(s.meta_m);
             s.src = std::move(resolved);
@@ -3722,9 +3722,11 @@ void update() {
                     Source src = s.original;
                     src.audio_language = chosen_language(s);
                     src.start = std::max(src.start, s.last_clock);
+                    src.link_refused = refused;
                     auto queue = std::move(g_queue);
                     int qi = g_queue_index;
                     start_session(src, s.pref_audio);
+                    if (g_s) g_s->original.link_refused = false;  // said once: not at a later change of quality too
                     g_queue = std::move(queue);
                     g_queue_index = qi;
                     return;

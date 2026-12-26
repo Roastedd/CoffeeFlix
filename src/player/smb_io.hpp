@@ -13,6 +13,6 @@ namespace player {
 // or nullptr with `error` set. Reads fail with AVERROR_EXIT once *abort is set.
 AVIOContext* smb_io_open(const std::string& url, const std::atomic<bool>* abort, std::string& error);
 // Frees a context from smb_io_open(); anything else (and null) is ignored.
-void smb_io_free(AVIOContext* pb);
+bool smb_io_free(AVIOContext* pb);  // true: it was one of these, and `pb` is gone
 
 }  // namespace player

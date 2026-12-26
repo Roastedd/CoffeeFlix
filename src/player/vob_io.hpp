@@ -15,6 +15,6 @@ bool vob_has_more_parts(const std::string& path);
 // the files could not be opened). Reads fail with AVERROR_EXIT once *abort is set.
 AVIOContext* vob_io_open(const std::string& path, const std::atomic<bool>* abort, std::string& error);
 // Frees a context from vob_io_open(); anything else (and null) is ignored.
-void vob_io_free(AVIOContext* pb);
+bool vob_io_free(AVIOContext* pb);  // true: it was one of these, and `pb` is gone
 
 }  // namespace player

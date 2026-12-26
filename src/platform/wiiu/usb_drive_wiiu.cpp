@@ -779,7 +779,9 @@ bool read(uint32_t lba, uint32_t count, void* out) {
 }
 
 bool can_eject() {
-    std::lock_guard<std::recursive_mutex> lk(g_m);
+    // Asked by the page in every frame: while a drive is being read or looked for, which can take many seconds, it is not waited for.
+    std::unique_lock<std::recursive_mutex> lk(g_m, std::try_to_lock);
+    if (!lk.owns_lock()) return false;
     return !g_system && g_client && g_drive.acquired;
 }
 

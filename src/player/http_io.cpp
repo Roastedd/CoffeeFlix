@@ -877,11 +877,12 @@ void http_io_discard(AVIOContext* pb) {
     s->work_cv.notify_all(); s->data_cv.notify_all();
 }
 
-void http_io_free(AVIOContext* pb) {
-    if (!pb || pb->read_packet != read_packet) return;
+bool http_io_free(AVIOContext* pb) {
+    if (!pb || pb->read_packet != read_packet) return false;
     close_stream((HttpStream*)pb->opaque);
     av_freep(&pb->buffer);  // FFmpeg may have replaced the original buffer
     avio_context_free(&pb);
+    return true;
 }
 
 bool http_io_stats(const AVIOContext* pb, HttpIoStats& out) {

@@ -575,5 +575,9 @@ void install_crash_reporter() {}
 void main_phase(const char*) {}
 std::string memory_summary() { return "unknown"; }
 void terminate_now(int code) { std::_Exit(code); }
+void end_process(int code) {
+    std::fflush(nullptr);
+    std::_Exit(code);
+}
 
 }  // namespace platform

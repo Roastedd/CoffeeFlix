@@ -30,7 +30,7 @@ constexpr size_t MAX_PASTE = 900 * 1000;
 const char* const NEW_ISSUE = "https://github.com/Roastedd/CoffeeFlix/issues/new?";
 
 // Settings whose values are private wherever they show up in the log.
-const char* const PRIVATE_SETTINGS[] = {"yt_account_token", "yt_visitor", "twitch_device_id", "jf_token",
+const char* const PRIVATE_SETTINGS[] = {"yt_account_token", "yt_visitor", "yt_player_visitor", "twitch_device_id", "jf_token",
                                         "jf_device_id",     "jf_user_id", "jf_user_name", "lock_hash", "lock_salt",
                                         "supporter_email",  "supporter_device"};
 

@@ -5,6 +5,9 @@
 // a few seconds while another thread puts the details into the log and sends them. Then the
 // system carries on as it would have. A stall of the main loop that isn't a crash gets a line in
 // the log too, from the same watching thread.
+#include "core/cpu.hpp"
+#include "core/io_marker.hpp"
+#include <algorithm>
 #include "crash_wiiu.hpp"
 
 #include <coreinit/context.h>
@@ -192,6 +195,33 @@ void report() {
     log_message(LOG_ERROR, "Crash", "Memory: %s; the main thread was: %s", memory_summary().c_str(), g_phase.load());
 }
 
+OSThread* g_main = nullptr;
+
+// What holds the main thread up, into the log: what it waits for and who has it, where in the program it is, which file calls are open,
+// how far the GPU is, and what the other threads do. (Reading a waiting thread's saved registers and stack changes nothing for it.)
+void report_stall(bool all_threads) {
+    char text[2048];
+    if (g_main) {
+        size_t n = thread_where(g_main, text, sizeof(text) - 1);
+        text[n] = 0;
+        log_message(LOG_WARNING, "Crash", "Main thread: %s", text);
+        std::string line = where(g_main->context.srr0) + "  " + where(g_main->context.lr);
+        uint32_t frame = g_main->context.gpr[1];
+        for (int i = 0; i < 14 && stack_address(frame); i++) {
+            const uint32_t next = *(const uint32_t*)frame;
+            if (next <= frame || next - frame > 0x200000 || !stack_address(next)) break;
+            line += "  " + where(*(const uint32_t*)(next + 4));
+            frame = next;
+        }
+        log_message(LOG_WARNING, "Crash", "Its call stack: %s", line.c_str());
+    }
+    size_t n = iomark::describe(text, sizeof(text));
+    if (n < sizeof(text) - 1) n += describe_gpu(text + n, sizeof(text) - n);
+    if (all_threads && n < sizeof(text) - 1) n += cpu::where(text + n, sizeof(text) - n);
+    text[std::min(n, sizeof(text) - 1)] = 0;
+    for (char* line = std::strtok(text, "\n"); line; line = std::strtok(nullptr, "\n")) log_message(LOG_WARNING, "Crash", "%s", line);
+}
+
 // Waits for a crash to report, and tells when the main loop stops for seconds. Runs on a thread
 // of its own with nothing shared with the rest, so that whatever stopped the others doesn't stop it.
 void watch() {
@@ -225,6 +255,7 @@ void watch() {
             const bool away = g_background.load();
             log_message(away ? LOG_OK : LOG_WARNING, "Crash", "The main loop hasn't gone round for %.0f s%s; the main thread is: %s", stalled,
                         away ? " (the app is in the background)" : "", g_phase.load());
+            if (!away && (told == 1 || told == 3)) report_stall(told == 3);
             if (!away) dev_log::flush_now();
         }
     }
@@ -233,6 +264,7 @@ void watch() {
 }  // namespace
 
 void install() {
+    g_main = OSGetCurrentThread();  // called by it
     hook(OS_EXCEPTION_TYPE_MACHINE_CHECK, on_exception<OS_EXCEPTION_TYPE_MACHINE_CHECK>);
     hook(OS_EXCEPTION_TYPE_DSI, on_exception<OS_EXCEPTION_TYPE_DSI>);
     hook(OS_EXCEPTION_TYPE_ISI, on_exception<OS_EXCEPTION_TYPE_ISI>);
