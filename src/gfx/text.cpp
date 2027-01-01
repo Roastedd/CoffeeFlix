@@ -19,6 +19,7 @@ struct Glyph {
     float off_x = 0, off_y = 0;  // raster px, relative to pen position / line top
     float advance = 0;           // raster px
     bool visible = false;
+    bool blank = false;          // no room for it this frame (see may_reset): made again in the next
 };
 
 struct Metrics {
@@ -31,10 +32,41 @@ const char* FILES[WEIGHT_COUNT] = {
 };
 
 std::vector<uint8_t> g_font_data[WEIGHT_COUNT];
-std::unordered_map<uint64_t, Glyph> g_glyphs;
+// By weight, size, language order and character. Mixed: size_t has 32 bits on the Wii U and the standard hash is the number itself there,
+// so all sizes and weights of a letter fell on the same place.
+struct GlyphHash {
+    size_t operator()(uint64_t k) const { return (size_t)((uint32_t)k ^ (uint32_t)(k >> 32) * 0x9E3779B1u); }
+};
+std::unordered_map<uint64_t, Glyph, GlyphHash> g_glyphs;
+// The plain letters of each weight and size, found without the map: a page asks for thousands of letters a frame. They point into
+// g_glyphs, whose entries stay where they are until it is emptied (forget_glyphs).
+struct Sheet { const Glyph* g[128] = {}; };
+std::unordered_map<uint32_t, Sheet> g_sheets;
+Sheet* g_sheet = nullptr;  // the one asked for last
+uint32_t g_sheet_key = 0;
+void forget_glyphs() {
+    g_glyphs.clear();
+    g_sheets.clear();
+    g_sheet = nullptr;
+}
+Sheet& sheet(uint32_t key) {
+    if (!g_sheet || g_sheet_key != key) {
+        g_sheet = &g_sheets[key];
+        g_sheet_key = key;
+    }
+    return *g_sheet;
+}
 std::unordered_map<uint32_t, Metrics> g_metrics;
 int g_atlas_gen = 0;
 Work g_work;
+
+// A page with more different characters than the atlas holds (long texts in Chinese or Japanese) would throw all of them away and
+// make them again once or twice in every frame, and the page would stand still. The atlas is emptied once a frame at most:
+// what doesn't fit after that takes its place in the line but isn't drawn until the next frame.
+uint32_t g_frames = 0;          // counted by take_work, which the main loop calls once a frame
+uint32_t g_reset_frame = ~0u;   // the one the atlas was last emptied in
+Uint64 g_reset_at = 0;
+bool g_full = false;            // and full again since
 
 // Chinese, Japanese and Korean come from the system's fonts (Inter has none of it).
 platform::FontFile g_cjk[platform::CJK_FONT_COUNT];
@@ -55,6 +87,9 @@ Face g_cjk_faces[platform::CJK_FONT_COUNT];
 double seconds_since(Uint64 start) {
     return (double)(SDL_GetPerformanceCounter() - start) / (double)SDL_GetPerformanceFrequency();
 }
+
+// Whether the atlas may be emptied now. (After a second in any case: something else than the main loop may be drawing.)
+bool may_reset() { return g_reset_frame != g_frames || seconds_since(g_reset_at) > 1; }
 
 TTF_Font* sized(Face& f, int px, bool bold) {
     if (!f.font) return nullptr;
@@ -141,17 +176,16 @@ int cjk_order() {
 
 void check_atlas_generation() {
     if (g_atlas_gen != gfx::atlas_generation()) {
-        g_glyphs.clear();
+        forget_glyphs();
         g_atlas_gen = gfx::atlas_generation();
     }
 }
 
-const Glyph& get_glyph(Weight w, int px, uint32_t cp) {
-    check_atlas_generation();
+const Glyph& make_glyph(Weight w, int px, uint32_t cp) {
     int order = cjk_order();
     uint64_t key = ((uint64_t)w << 56) | ((uint64_t)px << 32) | ((uint64_t)order << 24) | cp;
     auto it = g_glyphs.find(key);
-    if (it != g_glyphs.end()) return it->second;
+    if (it != g_glyphs.end() && !(it->second.blank && may_reset())) return it->second;
 
     Glyph g;
     Uint64 start = SDL_GetPerformanceCounter();
@@ -189,6 +223,10 @@ const Glyph& get_glyph(Weight w, int px, uint32_t cp) {
     int minx = 0, maxx = 0, miny = 0, maxy = 0, advance = 0;
     TTF_GlyphMetrics32(font, cp, &minx, &maxx, &miny, &maxy, &advance);
     g.advance = (float)advance;
+    if (g_full && !may_reset()) {
+        g.blank = true;
+        return g_glyphs[key] = g;
+    }
 
     // White, with the coverage in alpha: only the alpha matters, so it's read straight out of
     // SDL_ttf's ARGB pixels into the atlas's RGBA, trimmed to the pixels that show.
@@ -214,9 +252,25 @@ const Glyph& get_glyph(Weight w, int px, uint32_t cp) {
                 for (int x = 0; x < gw; x++) rgba[((size_t)y * gw + x) * 4 + 3] = alpha(x0 + x, y0 + y);
             gfx::AtlasRegion region;
             if (!gfx::atlas_alloc(gw, gh, &region)) {
-                log_message(LOG_WARNING, "Text", "Glyph atlas full, resetting");
+                if (!may_reset()) {
+                    g_full = true;
+                    g.blank = true;
+                    SDL_FreeSurface(s);
+                    return g_glyphs[key] = g;
+                }
+                static int resets = 0;
+                static Uint64 told = 0;
+                resets++;
+                if (!told || seconds_since(told) > 5) {  // each line is written through to the card
+                    log_message(LOG_WARNING, "Text", "Glyph atlas full, resetting (%d since the last line)", resets);
+                    told = SDL_GetPerformanceCounter();
+                    resets = 0;
+                }
+                g_reset_frame = g_frames;
+                g_reset_at = SDL_GetPerformanceCounter();
+                g_full = false;
                 gfx::atlas_reset_dynamic();
-                g_glyphs.clear();
+                forget_glyphs();
                 g_atlas_gen = gfx::atlas_generation();
                 gfx::atlas_alloc(gw, gh, &region);
             }
@@ -235,6 +289,16 @@ const Glyph& get_glyph(Weight w, int px, uint32_t cp) {
     g_work.glyph_seconds += took;
     g_work.slowest_glyph = std::max(g_work.slowest_glyph, took);
     return g_glyphs[key] = g;
+}
+
+const Glyph& get_glyph(Weight w, int px, uint32_t cp) {
+    check_atlas_generation();
+    if (cp >= 128) return make_glyph(w, px, cp);
+    const uint32_t key = ((uint32_t)w << 16) | (uint32_t)px;
+    if (const Glyph* g = sheet(key).g[cp]; g && !g->blank) return *g;
+    const Glyph& g = make_glyph(w, px, cp);
+    sheet(key).g[cp] = &g;  // looked up again: making it may have emptied a full atlas
+    return g;
 }
 
 }  // namespace
@@ -283,7 +347,7 @@ void shutdown() {
         if (f.font) TTF_CloseFont(f.font);
     for (Face& f : g_faces) f = Face{};
     for (Face& f : g_cjk_faces) f = Face{};
-    g_glyphs.clear();
+    forget_glyphs();
     g_metrics.clear();
     TTF_Quit();
 }
@@ -291,6 +355,7 @@ void shutdown() {
 Work take_work() {
     Work w = g_work;
     g_work = Work{};
+    g_frames++;
     return w;
 }
 
@@ -318,7 +383,7 @@ float measure(Font f, std::string_view s) {
 
 float draw(Font f, float x, float y, std::string_view s, gfx::Color c, Align align) {
     if (s.empty() || c.a == 0) return 0;
-    float w = measure(f, s);
+    float w = align == LEFT ? 0 : measure(f, s);  // to the left it isn't needed before: it is added up on the way
     if (align == CENTER) x -= w * 0.5f;
     else if (align == RIGHT) x -= w;
     int px = raster_size(f);
@@ -336,8 +401,9 @@ float draw(Font f, float x, float y, std::string_view s, gfx::Color c, Align ali
                             g.region, c);
         }
         pen += g.advance / rs;
+        if (align == LEFT) w += g.advance;
     }
-    return w;
+    return align == LEFT ? w / rs : w;
 }
 
 static std::string cut_with_ellipsis(Font f, std::string_view s, float max_w) {

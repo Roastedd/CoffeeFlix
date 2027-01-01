@@ -252,7 +252,7 @@ private:
             return a;
         }, [this](Answer a) {
             polling_ = false;
-            interval_ = a.interval;
+            interval_ = std::max(5, a.interval);
             next_poll_ = ui::time() + interval_;
             if (a.result == yt_account::SIGNED_IN) {
                 done_ = true;

@@ -37,7 +37,15 @@ void save_account_fields(const Account& a) {
     store::set_str("nd_user", a.user_name);
     store::set_str("nd_token", a.token);
     store::set_str("nd_salt", a.salt);
-    store::save_now();
+}
+
+// On a worker: this follows a press, on the main thread, and the card can take seconds to answer. (store::tick() would save it too,
+// a few seconds later: this is for a console switched off right after signing in or out.)
+void save_soon() {
+    tasks::submit(tasks::API, []() -> std::function<void()> {
+        store::save_now();
+        return nullptr;
+    });
 }
 
 Account snapshot() {
@@ -146,6 +154,7 @@ void sign_out() {
         g_acc = Account();
         save_account_fields(g_acc);
     }
+    save_soon();
     g_version++;
 }
 
@@ -187,6 +196,7 @@ void add_account() {
         g_acc.server = s;
         save_account_fields(g_acc);
     }
+    save_soon();
     g_version++;
 }
 
@@ -287,6 +297,7 @@ AuthResult sign_in(const std::string& url, const std::string& user, const std::s
         g_acc = acc;
         save_account_fields(g_acc);
     }
+    save_soon();
     g_version++;
     res.ok = true;
     return res;

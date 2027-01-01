@@ -43,6 +43,10 @@ void set_lifecycle(const Lifecycle& handlers);
 // The end of a run that closed everything itself. Like returning from main(), but without destroying the global objects: a thread that is
 // still about (a request that hasn't noticed it is cancelled) would go on using them, and that crashed the app on its way out.
 void end_process(int code);
+// Only for closing, and for good: ends the calls every thread has in the network (a name lookup can't be interrupted any other way), so
+// that the threads inside them come back. The console stays on its loading screen for ever when a process ends with a thread in there
+// (GitHub #80, #127). Safe to call more than once and from any thread. Nothing on a desktop.
+void cut_network();
 // For the thread that ends a stuck process: a priority above the main thread's, so a spinning
 // thread can't keep it from running. Nothing on a desktop.
 void raise_thread_priority();
@@ -115,6 +119,9 @@ struct FontFile {
 bool cjk_font(CjkFont which, FontFile& out);
 
 bool network_connected();
+// There was a connection to the network and it is gone (Wi-Fi out of reach, the router restarting): nothing gets through until it is back.
+// The Wii U's platform code asks the system for a new one until it has it. Never true where nobody was connected to begin with.
+bool network_lost();
 std::string ip_address();
 // Prepares a new TCP socket before it connects (Wii U: large receive buffers, which a single
 // connection's speed depends on). Nothing elsewhere.

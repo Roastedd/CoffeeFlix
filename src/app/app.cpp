@@ -20,6 +20,7 @@
 #include "core/http.hpp"
 #include "core/i18n.hpp"
 #include "core/input.hpp"
+#include "core/media_transfer.hpp"
 #include "core/screentime.hpp"
 #include "core/sleep_timer.hpp"
 #include "core/stats.hpp"
@@ -748,6 +749,19 @@ void on_returned() {
     g_returned = true;
 }
 
+// The network was cut for closing: nothing sent from here on gets anywhere.
+bool g_network_cut = false;
+
+// Closing with the console's network gone: nothing can be sent any more, and every thread that is in the network would be waited for in
+// vain. It is cut at once, not after the waits.
+void cut_lost_network() {
+    if (g_network_cut || !platform::network_lost()) return;
+    log_message(LOG_WARNING, "App", "Closing without a network connection: cutting the network first");
+    trail::step("closing: the network was lost: cutting it first");
+    g_network_cut = true;
+    platform::cut_network();
+}
+
 // Closed from the HOME menu (Wii U). The player's decoder and downloads are let go of now, while
 // the system is still waiting on the app, and not after the app has told it that it's done: a decoder
 // that never returned from closing there is what a frozen console looked like. Should anything
@@ -755,7 +769,9 @@ void on_returned() {
 void on_exiting() {
     trail::step("closing: the player");
     exit_watchdog::arm(CLOSE_DEADLINE);
+    exit_watchdog::closing();
     g_quit = true;
+    cut_lost_network();
     player::close();  // queues its "stopped here" report to the server, which goes out while the network is still open to it
     bool closed = player::wait_closed(2000);
     log_message(closed ? LOG_OK : LOG_WARNING, "App", closed ? "The player has closed" : "The player is still closing");
@@ -770,10 +786,36 @@ void on_exiting() {
 // which step it was.
 struct Closing {
     double start = util::now_seconds();
+    bool cut = g_network_cut;  // the network has been cut: for a thread that did not end, or because it was lost
+    bool stuck = false;  // one did not end after that either: what the threads share is left as it is
     void step(const char* what) const {
+        platform::main_phase(what);
+        exit_watchdog::still_closing(6);
         trail::step("closing: %s", what);
         log_message(LOG_OK, "App", "Closing: %s (%.0f ms in)", what, (util::now_seconds() - start) * 1000);
         dev_log::flush_now();
+    }
+    // Waits for threads to end: `done` is given a time in milliseconds and says whether they have. The main thread never waits for ever
+    // here. It has to be the one that ends the app: when a worker held it up and the watchdog ended the process instead, the console stayed
+    // on its loading screen until it was switched off (GitHub #80, #127). What can hold a thread that long is a call into the network
+    // that can't be cancelled (looking up a server's name): cutting the network ends it.
+    template <class Done>
+    bool wait(const char* who, Done done) {
+        if (done(cut ? 500 : 1500)) return true;
+        if (!cut) {
+            cut = g_network_cut = true;
+            log_message(LOG_WARNING, "App", "Closing: %s did not end: cutting the network (%.0f ms in)", who, (util::now_seconds() - start) * 1000);
+            trail::step("closing: %s did not end: cutting the network", who);
+            platform::cut_network();
+            if (done(1000)) {
+                trail::step("closing: %s ended after that", who);
+                return true;
+            }
+        }
+        stuck = true;
+        log_message(LOG_ERROR, "App", "Closing: still waiting for %s: going on without it (%.0f ms in)", who, (util::now_seconds() - start) * 1000);
+        trail::step("closing: still waiting for %s: going on without it", who);
+        return false;
     }
 };
 
@@ -894,12 +936,15 @@ int run(int, char**) {
         return std::function<void()>();
     });
     stats::app_opened();
-    open_section(personal::start_section());
-    if (store::has_other_profiles()) {
-        // Left in a kids profile, the app starts in it: restarting is no way out of it.
-        const std::string last = store::last_profile();
-        if (store::profile(last).kids) use_profile(last, true);
-        else push(screens::make_profile_picker(true));  // who's watching
+    // Left in a kids profile, the app starts in it: restarting is no way out of it. Before any page is opened: the main profile's Home would
+    // begin its requests first.
+    const bool others = store::has_other_profiles();
+    const std::string last_profile = others ? store::last_profile() : std::string();
+    if (others && store::profile(last_profile).kids) {
+        use_profile(last_profile, true);
+    } else {
+        open_section(personal::start_section());
+        if (others) push(screens::make_profile_picker(true));  // who's watching
     }
 
     // For the screenshot tests: a screen to open at once.
@@ -909,6 +954,7 @@ int run(int, char**) {
         else if (!strcmp(open, "activity")) push(screens::make_activity(""));
         else if (!strncmp(open, "sleep:", 6)) { sleep_timer::start(atoi(open + 6)); screens::show_sleep_timer_menu(); }
         else if (!strncmp(open, "screentime:", 11)) push(screens::make_screen_time(open + 11));
+        else if (!strcmp(open, "games")) open_section(SEC_GAMES);
         else if (!strcmp(open, "updates")) push(screens::make_update());
         else if (!strcmp(open, "jellyfin")) push(screens::make_jellyfin());
         else if (!strcmp(open, "stability")) push(screens::make_stability_lab());
@@ -1018,6 +1064,16 @@ int run(int, char**) {
             if (resumed.service == "twitch" && !resumed.id.empty() && !store::kids_profile())
                 twitch_chat::start(resumed.id);
         }
+        {   // the console's network connection went, or is back
+            static bool was_lost = false;
+            const bool lost = platform::network_lost();
+            if (lost != was_lost) {
+                was_lost = lost;
+                http::set_offline(lost);
+                if (lost) ui::toast(tr("The network connection is lost. Trying to connect again..."), ic::WIFI_OFF);
+                else ui::toast(tr("Connected to the network again"), ic::WIFI);
+            }
+        }
         player::update();
         {   // the sleep timer: stops what plays, with the sound fading out before, or at the end of this one
             const bool ended = player::state() == player::ENDED;
@@ -1082,7 +1138,9 @@ int run(int, char**) {
     log_message(LOG_OK, "App", "Shutting down");
     platform::allow_gpu_probe(false);  // the black box must not ask the GPU while it is being shut down (it is stopped at the very end)
     exit_watchdog::arm(CLOSE_DEADLINE);
-    const Closing closing;
+    exit_watchdog::closing();
+    cut_lost_network();
+    Closing closing;
     closing.step("updater and mini player");
     updater::stop();
     mini_player::shutdown();
@@ -1090,7 +1148,7 @@ int run(int, char**) {
     closing.step("screens");
     g_stack.clear();
     closing.step("player");
-    player::shutdown();
+    closing.wait("the player", [](int ms) { return player::shutdown(ms); });
     usbstorage::close();  // USB disks read by the app: files closed, raw devices given back
     usbdrive::close();  // a USB DVD drive taken from the system: given back
     g_stack.clear();
@@ -1102,30 +1160,34 @@ int run(int, char**) {
     // transfer of its own (GitHub #80): none start now.
     http::set_background(true);
     http::cancel_running();
-    // Native DNS can be uninterruptible. Keep shared state alive until the chat
-    // worker joins; the already-armed process watchdog handles a stuck resolver.
-    // In particular, never detach into HTTP/SDL/static-state destruction.
-    while (!twitch_chat::shutdown(250)) {}
-    tasks::shutdown();
+    // A thread that does not end keeps what it uses: from here on, what the threads share is only taken down when all of them have ended.
+    closing.wait("the chat", [](int ms) { return twitch_chat::shutdown(ms); });
+    closing.wait("the workers", [](int ms) { return tasks::shutdown(ms); });
+    closing.wait("the file receiver", [](int ms) { return media_transfer::shutdown(ms); });  // its page went with the screens
     closing.step("sound");
     audio::shutdown();
     closing.step("pictures, text and graphics");
     pad_views::shutdown();
-    images::shutdown();
-    text::shutdown();
+    if (!closing.stuck) {
+        images::shutdown();
+        text::shutdown();
+    }
     gfx::shutdown();
     closing.step("log and network");
-    dev_log::shutdown();
-    http::shutdown();
-    IMG_Quit();
+    dev_log::shutdown(closing.cut);
+    if (!closing.stuck) closing.wait("a request", [](int) { return http::shutdown(); });  // some are made by threads nobody waits for
+    if (!closing.stuck) IMG_Quit();
     SDL_DestroyRenderer(renderer);
     SDL_DestroyWindow(window);
     SDL_Quit();
+    trail::step("closing: the screen is let go");
     updater::finish_on_exit();  // nothing reads bundled files any more
     blackbox::stop();
     log_shutdown();
+    exit_watchdog::still_closing(8);  // the network connection is given back in there, which can take a few seconds
     platform::shutdown();
-    trail::finish();
+    if (closing.cut) trail::step("ended, after cutting the network");  // the next start says so, with the steps before it
+    else trail::finish();
     return 0;
 }
 

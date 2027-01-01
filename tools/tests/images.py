@@ -22,8 +22,8 @@ print('Artifacts:', folder, flush=True)
 sizes = []
 
 
-def note(name, w, h, big=False):
-    sizes.append(f'{name} {w} {h} {"big" if big else "ok"}')
+def note(name, w, h, big=False, verdict=None):
+    sizes.append(f'{name} {w} {h} {verdict or ("big" if big else "ok")}')
 
 
 def picture(w, h, mode='RGB'):
@@ -79,7 +79,15 @@ for w, h in [(4097, 4096), (5000, 5000), (20000, 20000), (60000, 300)]:
     note(f'bomb-{w}x{h}.png', w, h, True)
 for w, h in [(6000, 6000), (8000, 8000), (4097, 4097)]:
     Image.new('L', (w, h), 128).save(folder / f'bomb-{w}x{h}.jpg', quality=50)
-    note(f'bomb-{w}x{h}.jpg', w, h, True)
+    note(f'bomb-{w}x{h}.jpg', w, h, verdict='reduced')  # a JPEG over the limit loads at a half or less
+# Progressive ones are held whole while they are decoded, however small they are wanted: a camera's 24 megapixels are fine (with full
+# colour too), a file of a few hundred KB that needs 400 MB for it is refused.
+Image.new('RGB', (6000, 4000), (90, 120, 200)).save(folder / 'progressive-24mp.jpg', progressive=True, quality=80)
+note('progressive-24mp.jpg', 6000, 4000, verdict='reduced')
+Image.new('RGB', (6000, 4000), (90, 120, 200)).save(folder / 'progressive-24mp-444.jpg', progressive=True, quality=80, subsampling=0)
+note('progressive-24mp-444.jpg', 6000, 4000, verdict='reduced')
+Image.new('RGB', (12000, 12000), (90, 120, 200)).save(folder / 'progressive-bomb.jpg', progressive=True, quality=50)
+note('progressive-bomb.jpg', 12000, 12000, verdict='refused')
 Image.new('P', (20000, 5000), 0).save(folder / 'bomb-20000x5000.gif')
 note('bomb-20000x5000.gif', 20000, 5000, True)
 Image.new('L', (8200, 8200), 128).save(folder / 'bomb-8200x8200.webp', lossless=True)
@@ -89,6 +97,6 @@ note('bomb-9000x9000-lossy.webp', 9000, 9000, True)
 print('biggest file', max(p.stat().st_size for p in folder.iterdir()), 'bytes', flush=True)
 
 (folder / 'sizes.txt').write_text('\n'.join(sizes) + '\n')
-subprocess.run([str(root / 'build-desktop/images-test'), str(folder)], cwd=root,
+subprocess.run([os.environ.get('IMAGES_TEST', str(root / 'build-desktop/images-test')), str(folder)], cwd=root,
                env=dict(os.environ, SDL_VIDEODRIVER='dummy', SDL_AUDIODRIVER='dummy'), check=True, timeout=180)
 print('Picture size limit passed')

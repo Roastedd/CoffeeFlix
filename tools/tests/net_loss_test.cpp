@@ -9,6 +9,7 @@
 #include "core/store.hpp"
 #include "core/tasks.hpp"
 #include "gfx/gfx.hpp"
+#include "platform/platform.hpp"
 #include "player/player.hpp"
 
 struct Outcome { bool ended = false, failed = false; int finished = 0, stopped = 0, damaged = 0; double position = 0, duration = 0; std::string error; };
@@ -21,6 +22,7 @@ static Outcome play(const std::string& url, unsigned limit_ms, bool chunked = tr
     player::open(src);
     const auto began = SDL_GetTicks();
     while (SDL_GetTicks() - began < limit_ms) {
+        http::set_offline(platform::network_lost());  // as app.cpp does
         SDL_PumpEvents(); player::update(); SDL_Delay(5);
         player::Stats stats; if(player::stats(stats))o.damaged=std::max(o.damaged,stats.damaged_packets);
         if (player::state() == player::ENDED) { o.ended = true; break; }
@@ -42,7 +44,15 @@ int main(int argc, char** argv) {
     store::load(std::string(argv[2]) + "/store.json");
     tasks::init(); assert(audio::init()); player::init();
 
-    if (argc == 4) {
+    if (argc == 4 && std::string(argv[3]).rfind("--offline", 0) == 0) {
+        // The console's own network goes away in the middle and comes back 45 s later: longer than all the tries for a server that does
+        // not answer. The video waits and goes on by itself, whoever reads it.
+        const bool chunked = std::string(argv[3]) == "--offline-chunked";
+        auto offline = play(base + (chunked ? "/offline-chunked.mp4" : "/offline-ffmpeg.mp4"), 110000, chunked);
+        std::cerr << "offline: ended " << offline.ended << " failed " << offline.failed << " " << offline.error << " at " << offline.position << "/" << offline.duration << std::endl;
+        assert(offline.ended && !offline.failed && offline.finished == 1 && std::abs(offline.position - offline.duration) < 0.5);
+        std::cout << "PASS the network going away for 45 s is waited out (" << (chunked ? "own downloads" : "FFmpeg's reads") << ")" << std::endl;
+    } else if (argc == 4) {
         auto episode = play(base + "/episode.mkv", 60000, true, 3.0);
         assert(episode.ended && !episode.failed && episode.finished == 1 && episode.damaged == 0);
         assert(episode.duration > 10 && std::abs(episode.position - episode.duration) < 0.5);

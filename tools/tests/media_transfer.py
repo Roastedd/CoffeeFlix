@@ -155,6 +155,26 @@ try:
  print('PASS resume after interruption, offset correction, stale cleanup, cancel discards partial, folders, info, queue and speed reporting')
  s=partial('leaving.mp4');p.stdin.write('quit\n');p.stdin.flush();p.wait(timeout=4);s.close()
  assert not (received/'leaving.mp4').exists() and not list(received.glob('.upload-*'))
+ # A card that takes 3 s to say how much is free (25 s on a real one): opening the page asks nothing, the web page is answered at once,
+ # and leaving, opening again and closing never wait for the count.
+ slow=folder/'Slow';slow.mkdir()
+ q=subprocess.Popen(['build-desktop/media-transfer-test',str(slow)],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,bufsize=1,env=os.environ|{'SLOW_COUNT':'3000'})
+ def address():
+  while True:
+   line=q.stdout.readline();assert line,'the receiver ended'
+   if line.startswith('http://'):return urllib.parse.urlsplit(line.strip())
+ def ask(v):
+  c=http.client.HTTPConnection(v.hostname,v.port,timeout=8);t=time.time()
+  c.request('GET',v.path+'info',headers={'X-Upload-Key':v.path.strip('/').split('/')[-1]});r=c.getresponse();data=json.loads(r.read());c.close()
+  return data['free'],time.time()-t
+ v=address();free,took=ask(v);assert free==-1 and took<1,(free,took)
+ time.sleep(.3);q.stdin.write('reopen\n');q.stdin.flush();v=address()
+ free,took=ask(v);assert free==-1 and took<1,(free,took)   # still counting, for the one before
+ free,took=ask(v);assert free==4096000000 and took<5,(free,took)
+ q.stdin.write('quit\n');q.stdin.flush();rest=q.stdout.read();assert q.wait(timeout=8)==0 and 'closed' in rest,rest
+ q=subprocess.Popen(['build-desktop/media-transfer-test',str(slow)],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,bufsize=1,env=os.environ|{'SLOW_COUNT':'3000','STILL_COUNTING':'1'})
+ ask(address());time.sleep(.3);q.stdin.write('quit\n');q.stdin.flush();rest=q.stdout.read();assert q.wait(timeout=8)==0 and 'closed' in rest,rest
+ print('PASS a slow free-space count holds up neither the page, leaving, opening again nor closing')
  print('PASS upload bytes, duplicate/Unicode names, symlink protection, auth/origin/host checks, request limits, disconnect/cancel/close cleanup')
  print('Artifacts:',folder)
 finally:

@@ -1,8 +1,9 @@
-// Temporary, token-protected LAN receiver. Owns its worker and never exposes local files over HTTP.
+// Temporary, token-protected LAN receiver. Never exposes local files over HTTP. Its thread ends by itself after the
+// Server is gone: destroying one never waits (the thread may be in a card call that takes many seconds).
 //
 // Protocol (all requests need the session token in X-Upload-Key and the exact Host):
 //   GET  <base>/          the upload page
-//   GET  <base>/info      {"free":bytes|-1,"max":bytes,"folders":["Anime",...]}
+//   GET  <base>/info      {"free":bytes|-1 (not counted yet),"max":bytes,"folders":["Anime",...]}
 //   GET  <base>/upload    resume query. X-Upload-Id, X-Total-Size -> {"offset":bytes already kept}
 //   PUT  <base>/upload    the file, or the rest of it. X-File-Name (URL-encoded). Optional:
 //                           X-Upload-Id     8-64 lowercase hex characters; the partial file is KEPT if the
@@ -19,7 +20,6 @@
 #include <cstdint>
 #include <memory>
 #include <string>
-#include <thread>
 namespace media_transfer {
 #ifdef __ANDROID__
 constexpr uint64_t MAX_FILE = 1ull << 40; // no FAT limits: movies of tens of GB (off_t is 64-bit, see android.mk)
@@ -45,15 +45,16 @@ public:
     ~Server();
     Server(const Server&) = delete;
     Server& operator=(const Server&) = delete;
-    const std::string& url() const { return url_; }
+    const std::string& url() const; // "" when it isn't listening: status().error says why
     Status status() const;
     void cancel();
     struct State;
 private:
     std::shared_ptr<State> state_;
-    std::thread worker_;
     std::string url_;
 };
+// When the app closes, with every Server gone: false when a receiver's thread has not ended within `wait_ms`.
+bool shutdown(int wait_ms);
 bool valid_name(const std::string& name);
 bool valid_folder(const std::string& name);
 bool valid_upload_id(const std::string& id);

@@ -1,4 +1,10 @@
 {
+  "Connected to the network again": "Wieder mit dem Netzwerk verbunden",
+  "Couldn't load this": "Konnte nicht geladen werden",
+  "No network connection is available.": "Keine Netzwerkverbindung verfügbar.",
+  "The download failed": "Der Download ist fehlgeschlagen",
+  "The network connection is lost. Trying to connect again...": "Die Netzwerkverbindung ist weg. Es wird neu verbunden...",
+  "Waiting for the network...": "Warten auf das Netzwerk...",
   "Sunday": "Sonntag",
   "Monday": "Montag",
   "Tuesday": "Dienstag",

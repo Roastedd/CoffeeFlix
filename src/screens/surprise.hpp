@@ -47,10 +47,15 @@ Surprise pick_surprise(const SurpriseOptions& options);
 std::vector<std::string> recent_surprises();
 void remember_surprise(const std::string& path);
 
-// Opens it the way My Media opens a file: a song with the songs of its folder after it, a photo among its folder's.
-void open_surprise(const std::string& path);
+// Worker: the files to open it with, the way My Media opens a file: a song with the songs of its folder after it, a photo
+// among its folder's.
+struct SurpriseFolder {
+    std::vector<Entry> files;
+    size_t index = 0;  // the pick's
+};
+SurpriseFolder surprise_folder(const std::string& path);
 
-// The songs of the folder of `path` as a queue, `path` first and the rest shuffled: for music under a slideshow.
+// Worker: the songs of the folder of `path` as a queue, `path` first and the rest shuffled: for music under a slideshow.
 std::vector<player::Source> music_queue_from(const std::string& path, uint64_t seed);
 
 }  // namespace screens::media

@@ -11,6 +11,7 @@
 #include "core/json.hpp"
 #include "core/qr.hpp"
 #include "core/store.hpp"
+#include "core/trail.hpp"
 #include "core/util.hpp"
 #include "logger/log_scrub.hpp"
 #include "logger/logger.hpp"
@@ -128,7 +129,7 @@ std::string compose(const Info& info) {
            "addresses were taken out.\n";
 
     // Half the room each, and what one doesn't need to the other.
-    size_t room = MAX_PASTE - out.size() - 512, half = room / 2;
+    size_t room = MAX_PASTE - out.size() - 20 * 1024, half = room / 2;
     size_t a = parts[0].text.size(), b = parts[1].text.size();
     size_t limit[2] = {b < half ? room - b : half, a < half ? room - a : half};
     for (int i = 0; i < 2; i++) {
@@ -143,6 +144,9 @@ std::string compose(const Info& info) {
                          text.size() < p.text.size() ? ", the middle left out" : "");
         out += text;
     }
+    std::string stopped;  // short, and there however many times the app was started since
+    if (util::read_file(info.log_dir + "/" + trail::BAD_FILE, stopped) && !stopped.empty() && stopped.size() < 16 * 1024)
+        out += "\n======== the last run that did not end the way it should: its last steps ========\n" + scrub_log(stopped, info.secrets);
     return out;
 }
 

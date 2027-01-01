@@ -1,0 +1,69 @@
+Texture uploads never wait for the copy engine without end
+
+WIIU_UploadPlane submitted its DMA copy again for as long as DMAEWaitDone said
+it had not finished, on the main thread. It is submitted once now; when it does
+not finish the CPU does this copy and all later ones, and the app can ask how
+often that happened (SDL_WiiUGetUploadFailures). Small textures, like the
+blurred backdrops, never use the engine.
+
+--- a/include/SDL_system.h
++++ b/include/SDL_system.h
+@@ -734,6 +734,13 @@ extern DECLSPEC int SDLCALL SDL_WiiUSetNVTextureMemory(SDL_Texture * texture, vo
+  */
+ extern DECLSPEC int SDLCALL SDL_WiiUSetYUVTextureMatrix(SDL_Texture * texture, const float *matrix16);
+ 
++#define SDL_WIIU_UPLOAD_FAILURES 1
++/**
++ * How many texture uploads the copy engine (DMAE) did not finish in its time
++ * limit. After the first one all uploads are done by the CPU.
++ */
++extern DECLSPEC int SDLCALL SDL_WiiUGetUploadFailures(void);
++
+ /**
+  * Chooses what the GamePad gets of the window.
+  *
+--- a/src/render/wiiu/SDL_rtexture_wiiu.c
++++ b/src/render/wiiu/SDL_rtexture_wiiu.c
+@@ -294,6 +294,15 @@ void WIIU_SDL_SetTextureScaleMode(SDL_Renderer * renderer, SDL_Texture * texture
+     }
+ }
+ 
++/* Copies the copy engine did not finish in its time limit. After the first one
++   it is left alone for the rest of the run. */
++static volatile int uploadFailures = 0;
++
++int SDL_WiiUGetUploadFailures(void)
++{
++    return uploadFailures;
++}
++
+ /* Copies a rectangle of pixels into a surface. Wait for the GPU to be done
+    with the texture first. */
+ static void WIIU_UploadPlane(GX2Surface *surface, Uint32 BytesPerPixel,
+@@ -319,11 +328,23 @@ static void WIIU_UploadPlane(GX2Surface *surface, Uint32 BytesPerPixel,
+         /* DMA requires 8 byte alignment */
+         src_aligned = ((uintptr_t)src & 7U) == 0;
+         dst_aligned = ((uintptr_t)dst & 7U) == 0;
+-        /* DMA works best on textures bigger than 5KiB */
+-        if ((total_size > 5120) && (total_size & 3) == 0 && (src_aligned && dst_aligned)) {
++        /* DMA is for big textures and video planes; the CPU copies a small one in
++           microseconds, without depending on the copy engine */
++        if ((total_size > 256 * 1024) && (total_size & 3) == 0 && (src_aligned && dst_aligned) && !uploadFailures) {
++            DMAETimeStamp copy;
++
+             DCFlushRange(src, total_size);
+             /* Run a single DMA transfer and wait until transfer is done */
+-            while (!DMAEWaitDone(DMAECopyMem(dst, src, total_size >> 2, DMAE_SWAP_NONE)));
++            copy = DMAECopyMem(dst, src, total_size >> 2, DMAE_SWAP_NONE);
++            if (!DMAEWaitDone(copy)) {
++                /* Not in its time limit. Submitting it again for as long as it fails
++                   would hold the main thread for ever: the CPU does it. The engine
++                   gets one more wait first, as it may still be reading the caller's
++                   pixels, which are freed after this. */
++                uploadFailures++;
++                DMAEWaitDone(copy);
++                OSBlockMove(dst, src, total_size, true);
++            }
+         } else {
+             /* Otherwise, fallback to a single memory copy */
+             OSBlockMove(dst, src, total_size, true);

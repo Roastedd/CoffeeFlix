@@ -87,7 +87,7 @@ bool g_pad_keyboard = false;  // the keyboard is on the GamePad's own picture on
 void prepare_scene() {
     if (!available()) return;
     if (g_sleeping && !(remote_view() && g_playback_screen)) g_sleeping = false;
-    const bool keyboard = platform::text_input_state() == platform::TEXT_ACTIVE;
+    const bool keyboard = platform::text_input_showing();
     const bool remote = remote_view() && !g_suspended;
     if (remote && !g_target) make_target();
     // Reuse the texture across hybrid transitions; release it for explicit non-remote modes.
@@ -289,7 +289,7 @@ void update() {
     if (!available()) return;
     // The frame has already been drawn. Target changes belong to begin_frame(),
     // so menu actions cannot detach/free the picture before it is presented.
-    const bool keyboard = platform::text_input_state() == platform::TEXT_ACTIVE;
+    const bool keyboard = platform::text_input_showing();
     if (g_suspended) return;
 
     const int sound = sound_output();

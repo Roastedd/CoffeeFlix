@@ -314,12 +314,14 @@ public:
         trending_.fetch = [](const std::string& c) {
             return c.empty() ? youtube::trending() : youtube::Results();
         };
+        trending_.fetch_first = [](const youtube::Alive& alive) { return youtube::trending(alive); };
         trending_.cache_key = "trending";
         trending_.load();
         for (auto& tp : youtube::topics()) {
             auto f = std::make_unique<Feed>();
             std::string q = tp.query, name = tp.name;  // the English name: how yt_recs knows the topic
             f->fetch = [name, q](const std::string& c) { return c.empty() ? yt_recs::topic_feed(name, q) : youtube::Results(); };
+            f->fetch_first = [name, q](const youtube::Alive& alive) { return yt_recs::topic_feed(name, q, alive); };
             f->cache_key = "topic:" + name;
             topic_feeds_.push_back(std::move(f));
         }

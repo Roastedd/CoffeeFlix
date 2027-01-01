@@ -1,4 +1,10 @@
 {
+  "Connected to the network again": "ネットワークに再接続しました",
+  "Couldn't load this": "読み込めませんでした",
+  "No network connection is available.": "ネットワークに接続できません。",
+  "The download failed": "ダウンロードに失敗しました",
+  "The network connection is lost. Trying to connect again...": "ネットワーク接続が切れました。再接続しています...",
+  "Waiting for the network...": "ネットワークを待っています...",
   "Sunday": "日曜日",
   "Monday": "月曜日",
   "Tuesday": "火曜日",

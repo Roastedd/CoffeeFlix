@@ -1,4 +1,10 @@
 {
+  "Connected to the network again": "Weer verbonden met het netwerk",
+  "Couldn't load this": "Kan dit niet laden",
+  "No network connection is available.": "Geen netwerkverbinding beschikbaar.",
+  "The download failed": "De download is mislukt",
+  "The network connection is lost. Trying to connect again...": "De netwerkverbinding is weg. Er wordt opnieuw verbonden...",
+  "Waiting for the network...": "Wachten op het netwerk...",
   "Sunday": "zondag",
   "Monday": "maandag",
   "Tuesday": "dinsdag",

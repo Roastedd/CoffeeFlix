@@ -210,7 +210,7 @@ public:
         Id g = id("media_info");
         if (button(id(g, "open"), Rect(W - 60 - img_w, button_y, img_w, 52), plays ? tr("Play") : tr("Open"),
                    plays ? ic::PLAY : kind_icon(e_.kind), BTN_PRIMARY, g, F_DEFAULT))
-            open_file(siblings_, index_, "local", util::file_exists);
+            open_file(siblings_, index_, "local", util::file_exists, &scope_);
         hint_bar({{"A", plays ? tr("Play") : tr("Open")}, {"B", tr("Back")}});
     }
 
@@ -373,7 +373,7 @@ private:
                 if (at != dir_) return;  // another folder was opened meanwhile
                 folders_ = std::move(names);
                 loading_ = false;
-            });
+            }, tasks::LOCAL);
     }
 
     void ask_new_folder() {
@@ -412,10 +412,7 @@ std::string shown_path(const std::string& path) {
 class MediaScreen : public app::Screen {
 public:
     explicit MediaScreen(std::string path = "", std::string title = "") : path_(std::move(path)), title_(std::move(title)) {
-        if (path_.empty()) {
-            ensure_default_folders();
-            root_ = true;
-        }
+        root_ = path_.empty();
         dir_ = root_ ? platform::media_root() : path_;
         received_ = same_dir(dir_, received_folder());
         editable_ = editable_folder(dir_);
@@ -426,6 +423,7 @@ public:
     app::Section section() const override { return app::SEC_MEDIA; }
 
     void on_enter() override {
+        roots_.at = -1;
         reload();
     }
 
@@ -536,18 +534,35 @@ private:
         });
     }
 
-    float draw_roots(float x0, float y, Id g) {
+    // What the cards at the top say. Not asked again for every frame: the volumes can take a look at the disk (not on the Wii U), and
+    // each count reads its saved list through. Once a second.
+    struct Roots {
+        std::vector<platform::Volume> volumes;
+        size_t shares = 0;
+        double at = -1;
+    };
+    const Roots& roots() {
+        const double now = util::now_seconds();
+        if (roots_.at >= 0 && now - roots_.at < 1.0) return roots_;
         platform::Volume vols[8];
-        int n = platform::volumes(vols, 8);
-        auto shares = smb::saved_shares();
+        const int n = platform::volumes(vols, 8);
+        roots_.volumes.assign(vols, vols + n);
+        roots_.shares = smb::saved_shares().size();
+        roots_.at = now;
+        return roots_;
+    }
+
+    float draw_roots(float x0, float y, Id g) {
+        const Roots& known = roots();
+        const std::vector<platform::Volume> v = known.volumes;
+        const int n = (int)v.size();
+        const size_t nshares = known.shares;
         ShelfSpec ss;
         const bool usb = usbstorage::supported();  // USB sticks and disks formatted on a PC
         const bool drive = usbdrive::supported();  // a USB DVD drive: last, where it can be
         ss.count = n + 3 + (usb ? 1 : 0) + (drive ? 1 : 0);
         ss.shape = CARD_WIDE;
         ss.item_w = 230;
-        std::vector<platform::Volume> v(vols, vols + n);
-        size_t nshares = shares.size();
         const bool usb_in = usb && usbstorage::mounted();
         std::vector<std::string> usb_names;  // what is plugged in: "MOVIES \xC2\xB7 465.7 GB"
         if (usb_in)
@@ -590,7 +605,7 @@ private:
         ss.on_click = [v, usb](int i) {
             if (i < (int)v.size()) app::push(make_media_folder(v[i].path, v[i].label));
             else if (i == (int)v.size()) app::push(smb_browser_screen());
-            else if (i == (int)v.size()+1) { auto folder=received_folder(); util::make_dirs(folder); app::push(make_media_folder(folder,tr("Received files"))); }
+            else if (i == (int)v.size() + 1) app::push(make_media_folder(received_folder(), tr("Received files")));
             else if (i == (int)v.size() + 2) app::push(dlna_servers_screen());
             else if (usb && i == (int)v.size() + 3) app::push(make_usb_storage());
             else app::push(make_usb_drive());
@@ -619,7 +634,7 @@ private:
     void open(size_t i) {
         const Entry& e = listing_.entries[i];
         if (e.kind == K_DIR) app::push(std::make_unique<MediaScreen>(e.path, e.name));
-        else open_file(listing_.entries, i, "local", util::file_exists);
+        else open_file(listing_.entries, i, "local", util::file_exists, &ops_);
     }
 
     void open_path(const std::string& path) {
@@ -892,9 +907,15 @@ private:
         remember_surprise(p.path);
         const std::string path = p.path;
         std::vector<MenuItem> items;
-        items.push_back({tr("Open"), kind_icon(p.kind), [path] { open_surprise(path); }, ""});
+        items.push_back({tr("Open"), kind_icon(p.kind), [this, path] { surprise_open(path); }, ""});
         items.push_back({tr("Another one"), ic::SHUFFLE, [this, scope] { surprise_start(scope); }, ""});
         show_menu(display_name(util::file_name(path)), util::file_name(util::parent_dir(path)), std::move(items));
+    }
+
+    void surprise_open(const std::string& path) {
+        surprise_scope_.run<SurpriseFolder>([path] { return surprise_folder(path); }, [this](SurpriseFolder f) {
+            if (app::top() == this) open_file(f.files, f.index, "local", util::file_exists, &surprise_scope_);
+        });
     }
 
     bool searching_ = false;
@@ -904,6 +925,8 @@ private:
     double usb_last_look_ = 0;
     std::map<std::string, std::string> usb_present_;
     bool root_ = false, received_ = false, editable_ = false;
+    bool folders_made_ = false;
+    Roots roots_;
     bool loading_ = true;
     SortMode sort_ = SORT_NAME;
     Listing listing_;
@@ -925,13 +948,20 @@ private:
         std::string lang = i18n::current().code;
         loading_ = listing_.entries.empty();
         scope_.reset();
-        scope_.run<Listing>([dir, sort, lang] { return list_local(dir, sort, lang); },
+        // The folders that are always there are made first, once a visit (not again after one has been deleted here).
+        const bool defaults = root_ && !folders_made_, received = received_ && !folders_made_;
+        scope_.run<Listing>([dir, sort, lang, defaults, received] {
+                                if (defaults) ensure_default_folders();
+                                if (received) util::make_dirs(dir);
+                                return list_local(dir, sort, lang);
+                            },
                             [this](Listing l) {
                                 listing_ = std::move(l);
+                                folders_made_ = true;
                                 loading_ = false;
                                 if (!focus_path_.empty() || focus_index_ >= 0) restore_focus_ = true;
                                 queue_probes();
-                            });
+                            }, tasks::LOCAL);
     }
 };
 

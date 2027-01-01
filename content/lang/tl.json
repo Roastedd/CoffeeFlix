@@ -1,4 +1,10 @@
 {
+  "Connected to the network again": "Nakakonekta na muli sa network",
+  "Couldn't load this": "Hindi ito ma-load",
+  "No network connection is available.": "Walang magagamit na koneksyon sa network.",
+  "The download failed": "Nabigo ang pag-download",
+  "The network connection is lost. Trying to connect again...": "Nawala ang koneksyon sa network. Sinusubukang kumonekta muli...",
+  "Waiting for the network...": "Hinihintay ang network...",
   "Sunday": "Linggo",
   "Monday": "Lunes",
   "Tuesday": "Martes",

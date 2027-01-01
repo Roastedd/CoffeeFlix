@@ -57,6 +57,7 @@ double g_time = 0;
 uint64_t g_frame = 0;
 
 std::vector<Reg> g_cur, g_prev;
+int g_prev_top = 0;  // top_layer(g_prev), worked out once a frame: every item asks for it
 Id g_focus = 0;
 int g_focus_grace = 0;  // frames to keep an explicitly set focus that isn't drawn yet
 Id g_last_focus_group = 0;
@@ -179,7 +180,7 @@ float visible_fraction(const Reg& r) {
 // a finger's width, so small buttons don't need a precise tap.
 Id pick_tap_target(float x, float y) {
     constexpr float SLOP = 22.0f;
-    int top = top_layer(g_prev);
+    const int top = g_prev_top;
     const Reg* best = nullptr;
     float best_d = SLOP;
     for (auto& r : g_prev) {
@@ -346,6 +347,7 @@ void begin_frame(Input& in, float dt) {
     g_time += g_dt;
     g_frame++;
     g_prev.swap(g_cur);
+    g_prev_top = top_layer(g_prev);
     g_cur.clear();
     g_tap_target = in.tap ? pick_tap_target(in.tx, in.ty) : 0;
     g_layer = 0;
@@ -382,7 +384,7 @@ Item focusable(Id id, const Rect& r, Id group, int flags) {
     g_cur.push_back(Reg{id, sr, clip, group, g_layer, flags});
 
     Item it;
-    int top = top_layer(g_prev);
+    const int top = g_prev_top;
     bool in_top = g_layer >= top;
 
     if (in_top && g_in) {

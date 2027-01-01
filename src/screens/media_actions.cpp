@@ -1,6 +1,9 @@
 #include "screens/media_actions.hpp"
 
 #include <algorithm>
+#include <atomic>
+#include <map>
+#include <memory>
 
 #include "core/i18n.hpp"
 #include "core/store.hpp"
@@ -37,9 +40,62 @@ std::string title_detail(const player::DiscTitle& t) {
 
 }  // namespace
 
+const std::string& FolderArt::of(const std::string& song) {
+    const std::string folder = util::parent_dir(song);
+    auto it = known_.find(folder);
+    if (it != known_.end()) return it->second;
+    std::string found;
+    for (const char* art : {"cover.jpg", "folder.jpg", "cover.png", "Folder.jpg", "Cover.jpg"}) {
+        const std::string p = util::join_path(folder, art);
+        if (exists_(p)) {
+            found = p;
+            break;
+        }
+    }
+    return known_.emplace(folder, std::move(found)).first->second;
+}
+
+namespace {
+
+// The disc whose titles are being read now, and for whom. Main thread only.
+struct DiscLook {
+    unsigned number = 0;
+    bool reading = false;
+    const app::Screen* screen = nullptr;
+    bool scoped = false;
+    std::weak_ptr<std::atomic<bool>> alive;  // the scope of the screen that asked
+
+    // The screen that asked is still there and on top. (A screen's address alone could be a new one's.)
+    bool wanted() const {
+        if (app::top() != screen) return false;
+        if (!scoped) return true;
+        const auto a = alive.lock();
+        return a && a->load();
+    }
+} g_look;
+
+}  // namespace
+
+void play_disc(const player::Source& base, const tasks::Scope* scope) {
+    ui::toast(tr("Looking at the disc\xE2\x80\xA6"), ic::ALBUM);
+    if (g_look.reading && g_look.wanted()) return;  // pressed again while it looks
+    g_look.reading = true;
+    g_look.screen = app::top();
+    g_look.scoped = scope != nullptr;
+    if (scope) g_look.alive = scope->token();
+    const unsigned number = ++g_look.number;
+    tasks::submit(tasks::API, [base, number]() -> std::function<void()> {
+        std::string error;
+        auto titles = std::make_shared<std::vector<player::DiscTitle>>(player::dvd_titles(base.url, error));
+        return [base, number, titles] {
+            if (number != g_look.number) return;  // another disc was opened since, from another screen
+            g_look.reading = false;
+            if (g_look.wanted()) play_disc(base, std::move(*titles));
+        };
+    });
+}
+
 void play_disc(const player::Source& base, std::vector<player::DiscTitle> listed) {
-    std::string error;
-    if (listed.empty()) listed = player::dvd_titles(base.url, error);
     std::vector<player::DiscTitle> titles;
     for (const player::DiscTitle& t : listed)
         if (t.seconds >= 60) titles.push_back(t);  // menus, logos and trailers of seconds left out
@@ -99,7 +155,7 @@ CardInfo entry_card(const Entry& e, const char* service) {
 }
 
 void open_file(const std::vector<Entry>& siblings, size_t index, const char* service,
-               const std::function<bool(const std::string&)>& exists) {
+               const std::function<bool(const std::string&)>& exists, const tasks::Scope* scope) {
     const Entry& e = siblings[index];
     switch (e.kind) {
         case K_VIDEO: {
@@ -124,12 +180,13 @@ void open_file(const std::vector<Entry>& siblings, size_t index, const char* ser
                 order_sidecars(subs, i18n::current().code);
             }
             for (const Sidecar& sc : subs) s.external_subs.push_back({sc.label, sc.path});
-            if (player::dvd_is_disc_path(e.path) && !smb::is_url(e.path)) play_disc(s);  // a DVD: which title
+            if (player::dvd_is_disc_path(e.path) && !smb::is_url(e.path)) play_disc(s, scope);  // a DVD: which title
             else play_video(s);
             break;
         }
         case K_AUDIO: {
             std::vector<player::Source> q;
+            FolderArt art(exists);
             int idx = 0;
             for (const Entry& o : siblings) {
                 if (o.kind != K_AUDIO) continue;
@@ -141,10 +198,7 @@ void open_file(const std::vector<Entry>& siblings, size_t index, const char* ser
                 if (util::starts_with(o.path, player::DVD_DRIVE_PATH)) s.title = strip_ext(o.name);  // a song on a disc: its file name
                 s.remember_position = false;
                 // Folder art (cover.jpg / folder.jpg) if there is no embedded cover.
-                for (const char* art : {"cover.jpg", "folder.jpg", "cover.png", "Folder.jpg", "Cover.jpg"}) {
-                    std::string p = util::join_path(util::parent_dir(o.path), art);
-                    if (exists(p)) { s.artwork = p; break; }
-                }
+                s.artwork = art.of(o.path);
                 q.push_back(std::move(s));
             }
             play_audio_queue(std::move(q), idx);

@@ -416,9 +416,11 @@ public:
             if (st != player::BUFFERING) waiting_since_ = -1;
             else if (waiting_since_ < 0) waiting_since_ = at;
             else if (at - waiting_since_ > 2) {
-                std::string pct = util::fmt("%d%%", (int)(player::buffering_progress() * 100));
+                const std::string pct = platform::network_lost() ? std::string(tr("Waiting for the network..."))
+                                                                 : util::fmt("%d%%", (int)(player::buffering_progress() * 100));
                 float y = vr_.cy() + r + 18;
-                gfx::fill_rrect(Rect(vr_.cx() - 34, y - 5, 68, 32), 16, Color(0, 0, 0, 120));
+                const float half = std::max(34.0f, text::measure(font::small_bold, pct) / 2 + 16);
+                gfx::fill_rrect(Rect(vr_.cx() - half, y - 5, half * 2, 32), 16, Color(0, 0, 0, 120));
                 text::draw(font::small_bold, vr_.cx(), y, pct, gfx::WHITE, text::CENTER);
             }
         } else {
@@ -626,6 +628,17 @@ private:
         comments_.frame(Rect(160, 96, W - 320, H - 96 - 84), 1.0f);
     }
 
+    // A choice for a menu or the keyboard: those stay open when the next video takes this player's place (the autoplay screens
+    // around it), and the choice does nothing then.
+    template <typename Action>
+    auto while_here(Action action) {
+        return [weak = std::weak_ptr<std::atomic<bool>>(life_.token()), action = std::move(action)](auto... args) mutable {
+            const auto alive = weak.lock();
+            if (alive && alive->load()) action(std::move(args)...);
+        };
+    }
+    tasks::Scope life_;  // only for its token: never reset, no work runs in it
+
     void draw_pad_upnext(const player::Source& src) {
         const Theme& t = theme();
         load_related(src.id);
@@ -633,7 +646,7 @@ private:
         const float bar_y = 100;
         float sx = 77, sw = 0;
         if (pad_chip(sx, bar_y, up_query_.empty() ? tr("Search YouTube") : up_query_.c_str(), ic::SEARCH, !up_query_.empty(), &sw)) {
-            prompt_text(tr("Search YouTube"), up_query_, tr("What to watch next"), [this](std::string q) { up_search(q); });
+            prompt_text(tr("Search YouTube"), up_query_, tr("What to watch next"), while_here([this](std::string q) { up_search(q); }));
         }
         sx += sw + 14;
         if (!up_query_.empty() && pad_chip(sx, bar_y, tr("Back to suggestions"), ic::CLOSE, false, &sw)) up_search("");
@@ -1116,7 +1129,8 @@ private:
         like_delta_ += (target == youtube::Rating::LIKE) - (before == youtube::Rating::LIKE);
         dislike_delta_ += (target == youtube::Rating::DISLIKE) - (before == youtube::Rating::DISLIKE);
         rating_busy_ = true;
-        rate_scope_.run<std::string>(
+        rate_scope_.run_or<std::string>(
+            tr("YouTube didn't accept that"),
             [id = src.id, target] {
                 std::string err;
                 return youtube::account_rate(id, target, err) ? std::string() : (err.empty() ? std::string(tr("YouTube didn't accept that")) : err);

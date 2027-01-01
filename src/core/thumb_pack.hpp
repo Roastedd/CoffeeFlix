@@ -1,8 +1,8 @@
 // The small pictures of photos and videos in My Media, kept in ONE file on the card (thumbs.pack) instead of a file for each:
 // a folder with hundreds of small .jpg and .meta files is clutter to look at, slow to list and to copy, and each one is a
-// separate card write. The pack is append-only; the index lives in memory (built by reading the record headers once);
-// when it grows past its limit the newest part is copied to a new file and the rest is dropped. Nothing in it is
-// precious: delete the file and the pictures are made again.
+// separate card write. The pack is append-only; the index lives in memory, with a copy beside the pack (thumbs.pack.idx)
+// so that a start doesn't have to read the header of every picture; when it grows past its limit the newest part is copied to a new file and the rest is dropped. Nothing in it is
+// precious: delete the files and the pictures are made again.
 //
 // A picture is found by a `key` (what it is a picture of: path and size shown) and valid while its `stamp` (what the
 // source looked like: its size and date) is the same, so a changed photo is simply written over.
@@ -28,13 +28,17 @@ void forget(uint64_t key);
 bool enabled();
 void set_enabled(bool on);
 // Drops the pictures made more than `days` ago (the ones seen again within a week are kept fresh by get()), so a pack of
-// things long since deleted or never looked at again doesn't stay. Called once at start.
+// things long since deleted or never looked at again doesn't stay. Called once at start. (Only when they are a fifth of the file or
+// more: it means copying the rest.)
 void tidy(int days);
 
-// Everything: the file goes away.
+// Everything: the file goes away. Waits for whatever is using the file, as all of these do: not for the main thread.
 void clear();
-// What the pack takes on the card, and how many pictures it holds.
+// What the pack takes on the card, without waiting for the card: for the main thread. 0 until its index has been read
+// (size_known), which tidy() does at start.
 uint64_t bytes();
+bool size_known();
+// How many pictures it holds. Reads the index if need be.
 size_t count();
 // An older version's thumbs folder (a file for each picture): removed once, its files only.
 void remove_old_folder();

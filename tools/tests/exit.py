@@ -7,7 +7,7 @@ import http.server, os, subprocess, sys, tempfile, threading, time
 from pathlib import Path
 
 root = Path(__file__).resolve().parents[2]
-binary = str(root / 'build-desktop/exit-test')
+binary = os.environ.get('EXIT_TEST', str(root / 'build-desktop/exit-test'))
 env = dict(os.environ, SDL_VIDEODRIVER='dummy', SDL_AUDIODRIVER='dummy')
 
 def run(args, timeout, expect_code=0):
@@ -45,6 +45,30 @@ assert 'did not end cleanly' in p.stdout and 'Opened: a video' in p.stdout, p.st
 took, p = run(['crash-report', str(crash_dir)], 20)  # one that ended properly
 assert 'did not end cleanly' not in p.stdout
 print('PASS the crash file and the last run\'s log are read back at the next start', flush=True)
+
+# Later in a run the crash file is open already (nothing to allocate for it when things go wrong), after the last run's was moved away.
+late_dir = Path(tempfile.mkdtemp(prefix='coffeeflix-crash-late-'))
+(late_dir / 'coffeeflix-crash.log').write_text('CRASH type 00000002 the run before\n')
+took, p = run(['crash-late', str(late_dir)], 20, expect_code=-6)
+assert 'the run before' in p.stdout.split('started')[0], p.stdout
+assert 'the run before' in (late_dir / 'coffeeflix-crash-previous.log').read_text()
+assert (late_dir / 'coffeeflix-crash.log').read_text() == 'TERMINATE uncaught std::runtime_error: late boom\n'
+(late_dir / 'coffeeflix-crash.log').write_text('')  # a run that ended well leaves it empty
+took, p = run(['crash-report', str(late_dir)], 20)
+assert 'The last run crashed' not in p.stdout, p.stdout
+print('PASS the crash file is ready before it is needed', flush=True)
+
+# A log writer that never comes back from its write doesn't hold the closing up.
+stuck = subprocess.Popen([binary, 'log-stuck', tempfile.mkdtemp(prefix='coffeeflix-log-stuck-')], cwd=root, env=env,
+                         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+assert stuck.wait(timeout=30) == 0
+print('PASS closing gives up on a log that cannot be written', flush=True)
+
+# The watchdog itself, with everything it could wait for stuck: the network cut, the log, the card.
+took = time.monotonic()
+p = subprocess.run([os.environ.get('WATCHDOG_TEST', str(root / 'build-desktop/exit-watchdog-test'))], capture_output=True, text=True, timeout=30)
+print(p.stdout.strip(), flush=True)
+assert p.returncode == 0 and 'PASS' in p.stdout, (p.returncode, p.stdout)
 
 # A long run's log on the card keeps its end (and so its "Shutting down"), not its start.
 log_dir = Path(tempfile.mkdtemp(prefix='coffeeflix-log-'))
@@ -107,6 +131,18 @@ base = f'http://127.0.0.1:{server.server_port}'
 # A worker waiting on a server that never answers doesn't hold the app up when it closes.
 took, p = run(['http-cancel', base], 60)
 assert 'PASS closing cancels a request' in p.stdout, p.stdout
+
+# ...nor does one inside a call that can't be cancelled at all (GitHub #80, #127).
+took, p = run(['workers-bounded'], 20)
+assert 'PASS a stuck worker does not hold the closing up' in p.stdout, (p.stdout, p.stderr)
+
+# HOME or closing: the request a worker makes after the cancel is stopped too (GitHub #80).
+took, p = run(['http-sequence', base], 60)
+assert 'PASS HOME stops the next request too' in p.stdout, (p.stdout, p.stderr)
+
+# ...and one that was already past the check, with no cancel at all, ends by itself.
+took, p = run(['http-background', base], 60)
+assert 'PASS a request running as the app leaves the front ends by itself' in p.stdout, (p.stdout, p.stderr)
 
 for mode in ('healthy', 'paused', 'stalled'):
     took, p = run([mode, base, str(folder)], 90)

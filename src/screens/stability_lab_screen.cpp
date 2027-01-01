@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <atomic>
 #include <deque>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -185,19 +186,25 @@ private:
         }
     }
 
+    // A piece of work on a worker, `busy` until it is done, or has failed for want of memory. Its answer is dropped when the lab was closed.
+    void in_background(std::atomic<bool>& busy, std::function<void()> work) {
+        busy = true;
+        scope_.run_or<bool>(false, [work = std::move(work)] {
+            work();
+            return true;
+        }, [this, &busy](bool) {
+            done_++;
+            busy = false;
+        });
+    }
+
     void run_memory() {
-        busy_ = true;
-        tasks::submit(tasks::API, [this]() -> std::function<void()> {
+        in_background(busy_, [] {
             std::vector<uint8_t> a(8u << 20), b(8u << 20);
             for (size_t i = 0; i < a.size(); i++) a[i] = (uint8_t)(i * 31 + 7);
             std::copy(a.begin(), a.end(), b.begin());
-            uint32_t sum = 0;
-            for (size_t i = 0; i < b.size(); i += 64) sum += b[i];
-            return [this, sum] {
-                (void)sum;
-                done_++;
-                busy_ = false;
-            };
+            volatile uint32_t sum = 0;  // read, so that the copy isn't left out
+            for (size_t i = 0; i < b.size(); i += 64) sum = sum + b[i];
         });
     }
 
@@ -206,76 +213,44 @@ private:
     void run_network() {
         const std::string server = updater::dev_server();
         if (server.empty()) return;
-        net_busy_ = true;
-        tasks::submit(tasks::API, [this, server]() -> std::function<void()> {
-            http::get("http://" + server + "/noise", {}, 20);
-            return [this] {
-                done_++;
-                net_busy_ = false;
-            };
-        });
+        in_background(net_busy_, [server] { http::get("http://" + server + "/noise", {}, 20); });
     }
 
     void run_card_write() {
-        busy_ = true;
-        const std::string path = util::join_path(platform::data_dir(), "stability.tmp");
-        tasks::submit(tasks::API, [this, path]() -> std::function<void()> {
+        in_background(busy_, [path = util::join_path(platform::data_dir(), "stability.tmp")] {
             const std::string data(4u << 20, 'x');
             util::write_file_atomic(path, data);
             remove(path.c_str());
-            return [this] {
-                done_++;
-                busy_ = false;
-            };
         });
     }
 
     void run_card() {
         const std::string path = next_photo();
         if (path.empty()) return;
-        busy_ = true;
-        tasks::submit(tasks::API, [this, path]() -> std::function<void()> {
+        in_background(busy_, [path] {
             std::string data;
             util::read_file(path, data);
-            return [this] {
-                done_++;
-                busy_ = false;
-            };
         });
+    }
+
+    static void decode(const std::string& data) {
+        if (SDL_Surface* s = images::decode(data, 1280, 720, images::FOCUS)) {
+            focus::analyze(s);
+            SDL_FreeSurface(s);
+        }
     }
 
     void run_decode() {
         if (sample_.empty()) return;
-        busy_ = true;
-        const std::string data = sample_;
-        tasks::submit(tasks::API, [this, data]() -> std::function<void()> {
-            if (SDL_Surface* s = images::decode(data, 1280, 720, images::FOCUS)) {
-                focus::analyze(s);
-                SDL_FreeSurface(s);
-            }
-            return [this] {
-                done_++;
-                busy_ = false;
-            };
-        });
+        in_background(busy_, [data = sample_] { decode(data); });
     }
 
     void run_card_decode() {
         const std::string path = next_photo();
         if (path.empty()) return;
-        busy_ = true;
-        tasks::submit(tasks::API, [this, path]() -> std::function<void()> {
+        in_background(busy_, [path] {
             std::string data;
-            if (util::read_file(path, data)) {
-                if (SDL_Surface* s = images::decode(data, 1280, 720, images::FOCUS)) {
-                    focus::analyze(s);
-                    SDL_FreeSurface(s);
-                }
-            }
-            return [this] {
-                done_++;
-                busy_ = false;
-            };
+            if (util::read_file(path, data)) decode(data);
         });
     }
 
@@ -317,6 +292,7 @@ private:
     std::string sample_;
     SDL_Texture* tex_ = nullptr;
     std::vector<Dead> dead_;
+    tasks::Scope scope_;
 };
 
 }  // namespace

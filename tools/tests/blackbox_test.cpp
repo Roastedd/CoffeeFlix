@@ -1,4 +1,4 @@
-// The black box: a record every so often in a file of its own (the last three kept), with the
+// The black box: a record every so often in a file of its own (the last five kept), with the
 // main loop's counters, the log's progress and a line for each thread; a clean end removes the file,
 // any other end leaves it for the next start to put in the log.
 #include <unistd.h>
@@ -56,8 +56,8 @@ int main() {
     assert(text.find("frame 1, last phase screen ended") != std::string::npos);
     assert(text.find("log: called") != std::string::npos);
     assert(text.find("  main ") != std::string::npos);  // the thread list
-    // The last three records, oldest first (7 or so have been made).
-    assert(count(text, "== ") == 3);
+    // The last five records, oldest first (7 or so have been made).
+    assert(count(text, "== ") == 5);
     double before = 0;
     for (size_t at = 0; (at = text.find("== ", at)) != std::string::npos; at += 3) {
         const double t = std::atof(text.c_str() + at + 3);

@@ -1,4 +1,10 @@
 {
+  "Connected to the network again": "已重新连接到网络",
+  "Couldn't load this": "无法加载",
+  "No network connection is available.": "没有可用的网络连接。",
+  "The download failed": "下载失败",
+  "The network connection is lost. Trying to connect again...": "网络连接已断开，正在尝试重新连接...",
+  "Waiting for the network...": "正在等待网络...",
   "Sunday": "星期日",
   "Monday": "星期一",
   "Tuesday": "星期二",

@@ -37,9 +37,11 @@ uint32_t rd32(const unsigned char* p, bool le) {
 // One IFD of the TIFF block: calls on each (tag, type, count, value-or-offset pointer).
 template <typename F>
 void each_entry(const unsigned char* tiff, size_t tiff_len, size_t ifd, bool le, F f, size_t* next_ifd = nullptr) {
-    if (ifd + 2 > tiff_len) return;
+    // (Offsets and lengths come from the file. They are compared by subtraction: a sum of two wraps round on the Wii U, where
+    // size_t has 32 bits, and passes.)
+    if (tiff_len < 2 || ifd > tiff_len - 2) return;
     const uint32_t n = rd16(tiff + ifd, le);
-    if (ifd + 2 + (size_t)n * 12 + 4 > tiff_len) return;
+    if ((size_t)n * 12 + 4 > tiff_len - ifd - 2) return;
     for (uint32_t i = 0; i < n; i++) {
         const unsigned char* e = tiff + ifd + 2 + (size_t)i * 12;
         f(rd16(e, le), rd16(e + 2, le), rd32(e + 4, le), e + 8);
@@ -48,8 +50,9 @@ void each_entry(const unsigned char* tiff, size_t tiff_len, size_t ifd, bool le,
 }
 
 std::string ascii(const unsigned char* tiff, size_t tiff_len, uint32_t count, const unsigned char* field, bool le) {
-    const unsigned char* p = count <= 4 ? field : tiff + rd32(field, le);
-    if (count > 4 && (size_t)rd32(field, le) + count > tiff_len) return "";
+    const size_t offset = rd32(field, le);
+    if (count > 4 && (offset > tiff_len || count > tiff_len - offset)) return "";
+    const unsigned char* p = count <= 4 ? field : tiff + offset;
     std::string s((const char*)p, count);
     while (!s.empty() && (s.back() == 0 || s.back() == ' ')) s.pop_back();
     return s;
@@ -80,7 +83,7 @@ void parse_exif(const unsigned char* seg, size_t len, size_t seg_start_in_data, 
             if (tag == 0x0201) off = rd32(val, le);
             else if (tag == 0x0202) length = rd32(val, le);
         });
-        if (off && length && (size_t)off + length <= tl) {
+        if (off && length && off <= tl && length <= tl - off) {
             out.thumb_offset = seg_start_in_data + 6 + off;
             out.thumb_length = length;
         }
@@ -134,6 +137,9 @@ SDL_Surface* decode_scaled(const std::string& data, int want_w, int want_h, int 
         return nullptr;
     }
     jpeg_create_decompress(&cinfo);
+    // A progressive picture is held whole, at two bytes a sample, before the first line comes out, however small it is wanted: a
+    // file of 5 MB can ask for 2 GB. Over this it is refused (on_error). A 24-megapixel photo takes 72 to 144 MB.
+    cinfo.mem->max_memory_to_use = 160L << 20;
     jpeg_mem_src(&cinfo, (const unsigned char*)data.data(), (unsigned long)data.size());
     jpeg_read_header(&cinfo, TRUE);
     if (cinfo.num_components != 3 && cinfo.num_components != 1) {  // CMYK and the like: SDL_image does those
@@ -173,7 +179,7 @@ SDL_Surface* decode_scaled(const std::string&, int, int, int) { return nullptr; 
 #endif
 
 SDL_Surface* decode_thumbnail(const std::string& data, const Info& info) {
-    if (!info.thumb_length || info.thumb_offset + info.thumb_length > data.size()) return nullptr;
+    if (!info.thumb_length || info.thumb_offset > data.size() || info.thumb_length > data.size() - info.thumb_offset) return nullptr;
     return decode_scaled(data.substr(info.thumb_offset, info.thumb_length), 0, 0);
 }
 

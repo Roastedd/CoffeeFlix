@@ -93,7 +93,9 @@ public:
             gfx::image_rotated(tex, Rect(r.x, r.y, r.w, r.h), player::video_rotation(), gfx::WHITE);
         } else gfx::fill_rect(Rect(0, 0, W, H), gfx::BLACK);
         const bool autoplay = store::get_bool("jf_autoplay", true), ready = !next_.id.empty();
-        if (loading_ || ended_at_ == 0) ended_at_ = util::now_seconds();
+        // With a menu or the keyboard open over this card the next one doesn't start: what was opened may belong to this player, and
+        // a video starting under someone who is typing isn't wanted. The countdown begins once it is closed.
+        if (loading_ || ended_at_ == 0 || menu_active() || prompt_active()) ended_at_ = util::now_seconds();
         EndCard card;
         card.title = current_.name;
         if (current_.type == "Episode") card.subtitle = util::fmt(tr("%s \xC2\xB7 S%d E%d"), current_.series_name.c_str(), current_.parent_index, current_.index);
@@ -133,7 +135,7 @@ private:
         video_->on_enter();
         if (!loading_) return;
         jf::Item cur = current_;  // looked up now, so it is ready when the episode ends
-        scope_.run<jf::Item>([cur] { return find_next(cur); }, [this](jf::Item found) {
+        scope_.run_or<jf::Item>({}, [cur] { return find_next(cur); }, [this](jf::Item found) {
             next_ = std::move(found);
             loading_ = false;
             if (!next_.id.empty()) images::get(jf::thumb(next_, 480), 480, 0);  // ready by the time it is shown
@@ -364,7 +366,7 @@ private:
         if (polling_ || ui::time() < next_poll_) return;
         polling_ = true;
         std::string u = server_url_, sec = secret_;
-        poll_.run<int>([u, sec] { return jf::quick_connect_poll(u, sec); }, [this, u, sec, on_signed_in](int st) {
+        poll_.run_or<int>(0, [u, sec] { return jf::quick_connect_poll(u, sec); }, [this, u, sec, on_signed_in](int st) {
             polling_ = false;
             next_poll_ = ui::time() + 2.5;
             if (st < 0) {
@@ -892,12 +894,14 @@ private:
             Id tid = id(tg, (int64_t)i);
             Item it = focusable(tid, r, tg);
             if (it.focused) page_.focus_range(r.y + page_.scroll() - 10, r.b() + page_.scroll() + 10);
-            Rect br = r.offset(bump_x(tid), bump_y(tid));
-            gfx::fill_rrect(br, 12, gfx::lerp(Color(255, 255, 255, i % 2 ? 6 : 12), t.surface_focus, it.f));
-            Color fg = gfx::lerp(t.text, gfx::rgb(0x15121A), it.f), fg2 = gfx::lerp(t.text3, Color(21, 18, 26, 150), it.f);
-            text::draw(font::body_bold, br.x + 30, br.cy() - 12, std::to_string(tr.index > 0 ? tr.index : (int)i + 1), fg2, text::CENTER);
-            text::draw_fit(font::body, br.x + 64, br.cy() - 12, br.w - 180, tr.name, fg);
-            text::draw(font::small_bold, br.r() - 20, br.cy() - 10, util::format_duration(tr.runtime), fg2, text::RIGHT);
+            if (r.b() >= -20 && r.y <= H + 20) {  // only what is on the screen: a playlist has hundreds
+                Rect br = r.offset(bump_x(tid), bump_y(tid));
+                gfx::fill_rrect(br, 12, gfx::lerp(Color(255, 255, 255, i % 2 ? 6 : 12), t.surface_focus, it.f));
+                Color fg = gfx::lerp(t.text, gfx::rgb(0x15121A), it.f), fg2 = gfx::lerp(t.text3, Color(21, 18, 26, 150), it.f);
+                text::draw(font::body_bold, br.x + 30, br.cy() - 12, std::to_string(tr.index > 0 ? tr.index : (int)i + 1), fg2, text::CENTER);
+                text::draw_fit(font::body, br.x + 64, br.cy() - 12, br.w - 180, tr.name, fg);
+                text::draw(font::small_bold, br.r() - 20, br.cy() - 10, util::format_duration(tr.runtime), fg2, text::RIGHT);
+            }
             if (it.clicked) play_tracks((int)i);
             y += 60;
         }

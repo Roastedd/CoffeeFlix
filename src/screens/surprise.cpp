@@ -148,8 +148,9 @@ void remember_surprise(const std::string& path) {
     store::set_str(RECENT_KEY, raw);
 }
 
-void open_surprise(const std::string& path) {
-    std::vector<Entry> siblings;
+SurpriseFolder surprise_folder(const std::string& path) {
+    SurpriseFolder out;
+    std::vector<Entry>& siblings = out.files;
     Entry e;
     e.name = util::file_name(path);
     e.path = path;
@@ -170,11 +171,10 @@ void open_surprise(const std::string& path) {
         }
         sort_entries(siblings, SORT_NAME);
     }
-    size_t index = 0;
     for (size_t i = 0; i < siblings.size(); i++)
-        if (siblings[i].path == path) index = i;
+        if (siblings[i].path == path) out.index = i;
     if (siblings.empty()) siblings.push_back(e);
-    open_file(siblings, index, "local", util::file_exists);
+    return out;
 }
 
 std::vector<player::Source> music_queue_from(const std::string& path, uint64_t seed) {
@@ -194,16 +194,14 @@ std::vector<player::Source> music_queue_from(const std::string& path, uint64_t s
     std::shuffle(songs.begin(), songs.end(), rng);
     songs.insert(songs.begin(), path);
     std::vector<player::Source> queue;
+    FolderArt art(util::file_exists);
     for (const std::string& song : songs) {
         player::Source s;
         s.url = song;
         s.service = "local";
         s.id = song;
         s.remember_position = false;
-        for (const char* art : {"cover.jpg", "folder.jpg", "cover.png", "Folder.jpg", "Cover.jpg"}) {
-            const std::string p = util::join_path(dir, art);
-            if (util::file_exists(p)) { s.artwork = p; break; }
-        }
+        s.artwork = art.of(song);
         queue.push_back(std::move(s));
     }
     return queue;

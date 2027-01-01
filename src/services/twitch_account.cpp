@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstdlib>
 #include <mutex>
 
 #include "core/http.hpp"
@@ -129,25 +130,44 @@ bool matches_locked(const Snapshot& s) {
     return g_version == s.version && g_owner == s.owner && store::context_current(s.owner);
 }
 
+// g_m is never held while the card is written: tick() and the screens take it on the main thread, and a card can take seconds to
+// answer. `save` writes to the card, so it's for a worker.
 bool forget(const Snapshot& old, bool save = true) {
-    std::lock_guard<std::mutex> lk(g_m);
-    if (!matches_locked(old)) return false;
-    if (!store::set_str_in_context(old.owner, SESSION, "")) return false;
-    g_session = {};
-    ++g_version;
-    ++g_flow;
-    g_flow_device.clear();
-    g_validation_pending = false;
+    {
+        std::lock_guard<std::mutex> lk(g_m);
+        if (!matches_locked(old)) return false;
+        if (!store::set_str_in_context(old.owner, SESSION, "")) return false;
+        g_session = {};
+        ++g_version;
+        ++g_flow;
+        g_flow_device.clear();
+        g_validation_pending = false;
+    }
     if (save) (void)store::save_now_checked();
     return true;
 }
 
+// The hourly check of a sign-in that nothing about has changed: there is nothing to write. The end is worked out anew from "seconds
+// left" each time, so it can be off by a little. A renewed pair is never the same, so it's always written.
+bool same_saved(const Session& a, const Session& b) {
+    return a.access == b.access && a.refresh == b.refresh && a.client == b.client && a.user == b.user && a.login == b.login &&
+           a.display == b.display && a.avatar == b.avatar && a.scopes == b.scopes && std::abs(a.expires - b.expires) <= 30;
+}
+
 bool keep(const Snapshot& old, const Session& s, bool new_account, uint64_t flow = 0) {
+    const bool write = new_account || !same_saved(old.session, s);
+    if (write) {
+        std::lock_guard<std::mutex> lk(g_m);
+        if (!matches_locked(old)) return false;
+        if (flow && (flow != g_flow || !store::context_current(g_flow_owner))) return false;
+        if (!store::set_str_in_context(old.owner, SESSION, serialize(s))) return false;
+    }
+    // Without g_m (see forget()). Only one of these runs at a time: authorize() and poll() hold g_network_m.
+    const bool saved = !write || store::save_now_checked();
     std::lock_guard<std::mutex> lk(g_m);
+    // Signed out, or another user or profile, while it was written: what they left is what counts.
     if (!matches_locked(old)) return false;
-    if (flow && (flow != g_flow || !store::context_current(g_flow_owner))) return false;
-    if (!store::set_str_in_context(old.owner, SESSION, serialize(s))) return false;
-    if (!store::save_now_checked()) {
+    if (!saved) {
         // A rotated refresh credential must not be reported as saved when the SD save failed.
         (void)store::set_str_in_context(old.owner, SESSION, "");
         g_session = {};

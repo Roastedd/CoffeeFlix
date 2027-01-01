@@ -12,7 +12,9 @@
 #include <vector>
 
 #include "core/util.hpp"
+#include "screens/media_actions.hpp"
 #include "screens/media_files.hpp"
+#include "screens/surprise.hpp"
 
 using namespace screens::media;
 
@@ -252,6 +254,83 @@ void test_file_ops(const std::string& base) {
     CHECK(!make_folder(root, videos + "/missing", "x").ok);
 }
 
+void test_move(const std::string& base) {
+    const std::string root = base + "/move-media", videos = root + "/Videos", music = root + "/Music", outside = base + "/move-outside";
+    util::make_dirs(videos + "/Shows/Season 1");
+    util::make_dirs(music);
+    util::make_dirs(outside);
+
+    // A video goes with its subtitle files.
+    for (const char* n : {"Film.mp4", "Film.srt", "Film.en.srt", "Other.srt"}) touch(videos + "/" + n);
+    Entry v = file_entry(videos, "Film.mp4", {"Film.srt", "Film.en.srt", "Other.srt"});
+    FileOp r = move_entry(root, v, videos + "/Shows");
+    CHECK(r.ok && r.path == videos + "/Shows/Film.mp4");
+    CHECK(exists(videos + "/Shows/Film.mp4") && exists(videos + "/Shows/Film.srt") && exists(videos + "/Shows/Film.en.srt"));
+    CHECK(!exists(videos + "/Film.mp4") && !exists(videos + "/Film.srt") && exists(videos + "/Other.srt"));
+
+    // Up a level, and to the root itself (a trailing slash is fine).
+    v = file_entry(videos + "/Shows", "Film.mp4", {"Film.srt", "Film.en.srt"});
+    r = move_entry(root, v, videos + "/");
+    CHECK(r.ok && r.path == videos + "/Film.mp4" && exists(videos + "/Film.srt"));
+    touch(videos + "/Loose.jpg");
+    r = move_entry(root, file_entry(videos, "Loose.jpg"), root);
+    CHECK(r.ok && exists(root + "/Loose.jpg") && !exists(videos + "/Loose.jpg"));
+
+    // Refused: the same folder, a name that is taken, a subtitle name that is taken, outside the card's folder.
+    touch(videos + "/Shows/Taken.mp4");
+    touch(videos + "/Taken.mp4");
+    CHECK(!move_entry(root, file_entry(videos, "Taken.mp4"), videos + "/Shows").ok && exists(videos + "/Taken.mp4"));
+    CHECK(!move_entry(root, file_entry(videos, "Taken.mp4"), videos).ok);
+    touch(videos + "/Pair.mp4");
+    touch(videos + "/Pair.srt");
+    touch(videos + "/Shows/Pair.srt");
+    v = file_entry(videos, "Pair.mp4", {"Pair.srt"});
+    CHECK(!move_entry(root, v, videos + "/Shows").ok && exists(videos + "/Pair.mp4") && exists(videos + "/Pair.srt"));  // nothing half done
+    CHECK(!move_entry(root, file_entry(videos, "Taken.mp4"), outside).ok && !exists(outside + "/Taken.mp4"));
+    CHECK(!move_entry(root, file_entry(videos, "Taken.mp4"), videos + "/missing").ok);
+    CHECK(!move_entry(root, file_entry(videos, "Taken.mp4"), videos + "/Taken.mp4").ok);  // not a folder
+    touch(outside + "/x.mp4");
+    CHECK(!move_entry(root, file_entry(outside, "x.mp4"), music).ok && exists(outside + "/x.mp4"));  // not from outside either
+
+    // Folders: with everything in them; not into themselves; not the top folders.
+    touch(videos + "/Shows/Season 1/e1.mp4");
+    r = move_entry(root, dir_entry(videos + "/Shows", "Season 1"), music);
+    CHECK(r.ok && exists(music + "/Season 1/e1.mp4") && !exists(videos + "/Shows/Season 1"));
+    CHECK(!move_entry(root, dir_entry(videos, "Shows"), videos + "/Shows").ok);
+    util::make_dirs(videos + "/Shows/Deep");
+    CHECK(!move_entry(root, dir_entry(videos, "Shows"), videos + "/Shows/Deep").ok && exists(videos + "/Shows/Deep"));
+    CHECK(!move_entry(root, dir_entry(root, "Videos"), music).ok && exists(videos));
+    CHECK(!move_entry(root, dir_entry(root, "Music"), videos).ok && exists(music));
+
+    // A link is never moved.
+    if (symlink(outside.c_str(), (videos + "/Link").c_str()) == 0) {
+        Entry l = dir_entry(videos, "Link");
+        l.link = true;
+        CHECK(!move_entry(root, l, music).ok && exists(videos + "/Link"));
+    }
+}
+
+// The cover beside a folder's songs is looked for once a folder, not once a song (each look is a wait for the card).
+void test_folder_art(const std::string& base) {
+    int asked = 0;
+    FolderArt art([&](const std::string& p) { asked++; return p == "/b/cover.png"; });
+    for (int i = 0; i < 300; i++) {
+        CHECK(art.of("/a/song " + std::to_string(i) + ".mp3").empty());
+        CHECK(art.of("/b/song " + std::to_string(i) + ".mp3") == "/b/cover.png");
+    }
+    CHECK(asked == 5 + 3);
+
+    const std::string album = base + "/album";
+    util::make_dirs(album);
+    for (const char* n : {"1.mp3", "2.mp3", "3.mp3", "folder.jpg", "notes.txt"}) touch(album + "/" + n);
+    const auto queue = music_queue_from(album + "/2.mp3", 7);
+    CHECK(queue.size() == 3 && queue[0].url == album + "/2.mp3");
+    for (const auto& s : queue) CHECK(s.artwork == album + "/folder.jpg");
+    const SurpriseFolder f = surprise_folder(album + "/3.mp3");
+    CHECK(f.files.size() == 3 && f.index == 2 && f.files[2].path == album + "/3.mp3");
+    CHECK(surprise_folder(base + "/gone/x.mp4").files.size() == 1);
+}
+
 }  // namespace
 
 int main() {
@@ -262,6 +341,8 @@ int main() {
     test_sidecars();
     test_names();
     test_file_ops(base);
+    test_move(base);
+    test_folder_art(base);
     std::string cmd = std::string("rm -rf '") + base + "'";
     if (g_failed == 0) std::system(cmd.c_str());
     else std::cerr << "left for a look: " << base << "\n";

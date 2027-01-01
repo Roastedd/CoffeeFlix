@@ -12,6 +12,7 @@
 #include "core/tasks.hpp"
 #include "screens/widgets.hpp"
 #include "services/youtube.hpp"
+#include "services/yt_feeds.hpp"
 
 namespace screens {
 namespace yt {
@@ -26,6 +27,8 @@ struct Feed {
     bool stale = false;
     tasks::Scope scope;
     std::function<youtube::Results(const std::string& continuation)> fetch;
+    // The first page of a feed that takes several requests, instead of `fetch`: they end when the page is left (`scope`'s token).
+    std::function<youtube::Results(const youtube::Alive& alive)> fetch_first;
 
     void load();
     void more();

@@ -1,4 +1,5 @@
 // Settings: appearance, playback quality, region, network, accounts, about.
+#include <atomic>
 #include <cstring>
 #include <memory>
 #include <mutex>
@@ -22,6 +23,7 @@
 #include "core/lock.hpp"
 #include "services/kids.hpp"
 #include "core/store.hpp"
+#include "core/tasks.hpp"
 #include "core/thumb_pack.hpp"
 #include "core/util.hpp"
 #include "logger/logger.hpp"
@@ -898,13 +900,17 @@ public:
             {   // The small pictures of photos and videos in My Media: one file, made again as needed.
                 Id iid = id(g, "thumbs");
                 float top = row_h(64);
-                static double looked = -100;
-                static uint64_t size = 0;
-                if (util::now_seconds() - looked > 2) { looked = util::now_seconds(); size = thumb_pack::bytes(); }
-                std::string v = size > 0 ? util::format_bytes(size) : tr("Empty");
+                static std::atomic<bool> clearing{false};  // on a worker: it waits for the card
+                const uint64_t size = clearing ? 0 : thumb_pack::bytes();
+                const bool known = clearing || thumb_pack::size_known();  // the file is read in the first seconds after the start
+                std::string v = !known ? "\xE2\x80\xA6" : size > 0 ? util::format_bytes(size) : tr("Empty");
                 if (value_row(iid, Rect(x0, top, w, 64), tr("Clear thumbnails"), v.c_str(), ic::IMAGE, g) && size > 0) {
-                    thumb_pack::clear();
-                    looked = -100;
+                    clearing = true;
+                    tasks::submit(tasks::API, []() -> std::function<void()> {
+                        thumb_pack::clear();
+                        clearing = false;
+                        return nullptr;
+                    });
                     toast(tr("Thumbnails cleared. They are made again as you browse."), ic::DELETE);
                 }
                 track(iid, top, 64);

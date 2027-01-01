@@ -22,6 +22,8 @@ TextInputState text_input_state();
 const std::string& text_input_value();
 // True when the OS draws its own keyboard UI (Wii U).
 bool text_input_native();
+// It has the controllers, or is still on the screen on its way out.
+bool text_input_showing();
 void text_input_cancel();
 // Acknowledge a DONE/CANCELLED result and return to IDLE.
 void text_input_reset();

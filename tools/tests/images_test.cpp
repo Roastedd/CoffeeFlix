@@ -154,7 +154,11 @@ static void test_limit() {
     CHECK(images::too_big(webp_lossless(16384, 16384)));
     CHECK(!images::too_big(webp_lossless(4096, 4096)));
     CHECK(images::too_big(webp_lossy(16383, 16383)));
-    CHECK(images::too_big(jpeg(6000, 6000)));
+    // A JPEG is decoded reduced (down to an eighth) when whole would be over the limit: a 24-megapixel camera's photo
+    // loads, one an eighth of which is still over 16 million pixels doesn't.
+    CHECK(!images::too_big(jpeg(6000, 6000)));
+    CHECK(!images::too_big(jpeg(5712, 4284)));
+    CHECK(images::too_big(jpeg(40000, 40000)));
     CHECK(images::too_big(jpeg(65535, 65535)));
     CHECK(!images::too_big(jpeg(4096, 4096)));
     CHECK(!images::too_big(jpeg(3840, 2160)));
@@ -221,7 +225,7 @@ static void test_real_pictures() {
             // SOF0 is the first FF C0 after the tables: 5 bytes on, height then width
             size_t at = big.find(bytes({0xff, 0xc0}));
             CHECK(at != std::string::npos);
-            if (at != std::string::npos) big.replace(at + 5, 4, be16(6000) + be16(6000));
+            if (at != std::string::npos) big.replace(at + 5, 4, be16(40000) + be16(40000));  // an eighth is still too big
         } else {
             big.replace(16, 8, be32(6000) + be32(6000));
         }
@@ -261,7 +265,7 @@ static std::string read_file(const std::string& path) {
     return ss.str();
 }
 
-// <folder>/sizes.txt: "<file> <width> <height> <ok|big>" for each file a real encoder made: the
+// <folder>/sizes.txt: "<file> <width> <height> <ok|big|reduced|refused>" for each file a real encoder made: the
 // size the header is read as, and whether the picture loads or is refused for its size.
 static void test_files(const std::string& folder) {
     std::ifstream list(folder + "/sizes.txt");
@@ -276,7 +280,12 @@ static void test_files(const std::string& folder) {
         CHECK(images::too_big(data) == big);
         auto t0 = std::chrono::steady_clock::now();
         SDL_Surface* s = images::decode(data);
-        if (big) {
+        if (verdict == "reduced") {  // a JPEG too big whole: decoded smaller, under the limit
+            CHECK(s != nullptr);
+            if (s) CHECK(s->w < w && (long long)s->w * s->h <= (16 << 20));
+        } else if (verdict == "refused") {  // a progressive one that would take more memory than there is to spare
+            CHECK(s == nullptr);
+        } else if (big) {
             CHECK(s == nullptr);
             CHECK(ms_since(t0) < 250);
         } else {

@@ -42,6 +42,7 @@ Samples sine_env(float f, float dur, float tau, float attack, float gain, float 
         float v = 0;
         for (size_t k = 0; k < partials.size(); k++) {
             ph[k] += 2 * PI * fi * partials[k].mult / RATE;
+            if (ph[k] > 2 * PI) ph[k] -= 2 * PI;  // sin() of a large number is slow on the console
             v += partials[k].gain * std::sin(ph[k]) * std::exp(-t / (tau * partials[k].tau_mult));
         }
         s[i] = v * std::min(1.0f, t / attack) * gain;
@@ -132,6 +133,7 @@ Samples subtle_open() {  // a breath of air and a small bell
         const float fc = 600 + 1400 * std::min(1.0f, t / 0.15f);
         y = (1 - a) * noise.next() + a * y;
         ph += 2 * PI * fc / RATE;
+        if (ph > 2 * PI) ph -= 2 * PI;
         s[i] = y * std::sin(ph) * 3.0f * std::min(1.0f, t / 0.04f) * std::exp(-std::max(0.0f, t - 0.04f) / 0.08f) * db(-18);
     }
     mix_into(s, tone(D6, 0.28f, 0.1f, 0.002f), 0.06f);

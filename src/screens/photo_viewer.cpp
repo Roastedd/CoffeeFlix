@@ -574,13 +574,18 @@ private:
         o.scope = media::SURPRISE_MUSIC;
         o.seconds = 3;
         o.seed = (uint64_t)(util::now_seconds() * 1e6);
-        music_scope_.run<media::Surprise>([o] { return media::pick_surprise(o); }, [this](media::Surprise p) {
+        // The song and the rest of its folder, all read on the worker. Empty: no song.
+        using Queue = std::vector<player::Source>;
+        music_scope_.run<Queue>([o] {
+            const media::Surprise p = media::pick_surprise(o);
+            return p.ok ? media::music_queue_from(p.path, (uint64_t)(util::now_seconds() * 1e3)) : Queue();
+        }, [this](Queue queue) {
             if (!slideshow_) return;
-            if (!p.ok) {
+            if (queue.empty()) {
                 toast(tr("No music found on the card"), ic::MUSIC);
                 return;
             }
-            play_audio_queue(media::music_queue_from(p.path, (uint64_t)(util::now_seconds() * 1e3)), 0, false);
+            play_audio_queue(std::move(queue), 0, false);
             music_started_ = true;
         });
     }

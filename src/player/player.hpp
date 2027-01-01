@@ -145,7 +145,9 @@ void init();
 // Three seconds is a warning threshold, not permission to abandon ownership. The app
 // arms an outer process-exit watchdog for native I/O that cannot be interrupted;
 // standalone callers must likewise own completion or provide that outer bound.
-void shutdown();
+// Closes what plays and waits for it. With a limit (milliseconds), false when a session is still closing by then: nothing it uses has been
+// taken down, and it can be asked again.
+bool shutdown(int wait_ms = -1);
 // Waits until sessions that were closed have finished letting go of their decoders and downloads,
 // for at most `milliseconds`. False when one still hasn't.
 bool wait_closed(int milliseconds);

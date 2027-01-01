@@ -1,6 +1,7 @@
 #include "gfx/gfx.hpp"
 
 #include <cmath>
+#include <map>
 #include <vector>
 #include <cstring>
 
@@ -154,24 +155,32 @@ void build_static_regions() {
 
 // Rounded-rect outline in screen space: for every point, the corner center and
 // the unit normal. Points at radius R are center + normal * R.
+// (Every card, button and bar goes through here and fill_path: they were about half of what drawing a page costs the main thread. The
+// normals are the same for all corners of as many steps, so their sines are worked out once.)
 void rrect_centers(const Rect& r, float rad, int segs_hint = 0) {
-    S.px.clear(); S.py.clear(); S.nx.clear(); S.ny.clear();
     int segs = segs_hint ? segs_hint : std::clamp((int)(rad * S.out_scale * 0.35f) + 2, 2, 14);
     const float cxs[4] = {r.x + rad, r.r() - rad, r.r() - rad, r.x + rad};
     const float cys[4] = {r.y + rad, r.y + rad, r.b() - rad, r.b() - rad};
     const float start[4] = {PI, 1.5f * PI, 0.0f, 0.5f * PI};
-    for (int c = 0; c < 4; c++) {
-        for (int i = 0; i <= segs; i++) {
-            float a = start[c] + (0.5f * PI) * i / segs;
-            S.px.push_back(cxs[c]);
-            S.py.push_back(cys[c]);
-            S.nx.push_back(std::cos(a));
-            S.ny.push_back(std::sin(a));
-        }
+    static std::map<int, std::vector<SDL_FPoint>> tables;
+    auto& normals = tables[segs];
+    if (normals.empty())
+        for (int c = 0; c < 4; c++)
+            for (int i = 0; i <= segs; i++) {
+                const float a = start[c] + (0.5f * PI) * i / segs;
+                normals.push_back({std::cos(a), std::sin(a)});
+            }
+    const size_t n = normals.size();
+    S.px.resize(n); S.py.resize(n); S.nx.resize(n); S.ny.resize(n);
+    for (size_t k = 0; k < n; k++) {
+        const size_t c = k / (size_t)(segs + 1);
+        S.px[k] = cxs[c]; S.py[k] = cys[c];
+        S.nx[k] = normals[k].x; S.ny[k] = normals[k].y;
     }
 }
 
 using ColorFn = SDL_Color (*)(float x, float y, const void* ctx);
+SDL_Color solid_color(float, float, const void* ctx) { return *(const SDL_Color*)ctx; }
 
 // Filled convex shape from the current centers/normals at radius `rad`, with a
 // feathered edge. Colors come from `fn` so gradients and textures share code.
@@ -183,29 +192,34 @@ void fill_path(float rad, float cx, float cy, SDL_Color (*color_at)(float, float
 
     auto uv = [&](float x, float y) { return uv_at ? uv_at(x, y, uvctx) : wuv; };
 
-    SDL_FPoint cuv = uv(cx, cy);
-    int center = add_vertex(cx, cy, color_at(cx, cy, ctx), cuv.x, cuv.y);
-    int first_in = (int)S.verts.size();
+    const int center = (int)S.verts.size(), first_in = center + 1;
+    const size_t at = S.idx.size();
+    S.verts.resize(S.verts.size() + 1 + 2 * n);
+    S.idx.resize(at + 9 * n);
+    SDL_Vertex* v = &S.verts[center];  // (after the resizes, which move them)
+    int* q = &S.idx[at];
+    const bool one_color = color_at == solid_color;
+    SDL_Color ci = color_at(cx, cy, ctx);
+    *v++ = SDL_Vertex{SDL_FPoint{cx, cy}, ci, uv(cx, cy)};
+    const float in = rad - aa, out = rad + aa;
     for (size_t i = 0; i < n; i++) {
-        float ix = S.px[i] + S.nx[i] * (rad - aa), iy = S.py[i] + S.ny[i] * (rad - aa);
-        float ox = S.px[i] + S.nx[i] * (rad + aa), oy = S.py[i] + S.ny[i] * (rad + aa);
-        SDL_Color ci = color_at(ix, iy, ctx);
+        const float ix = S.px[i] + S.nx[i] * in, iy = S.py[i] + S.ny[i] * in;
+        const float ox = S.px[i] + S.nx[i] * out, oy = S.py[i] + S.ny[i] * out;
+        if (!one_color) ci = color_at(ix, iy, ctx);
         SDL_Color co = ci;
         co.a = 0;
-        SDL_FPoint iu = uv(ix, iy), ou = uv(ox, oy);
-        add_vertex(ix, iy, ci, iu.x, iu.y);
-        add_vertex(ox, oy, co, ou.x, ou.y);
+        *v++ = SDL_Vertex{SDL_FPoint{ix, iy}, ci, uv(ix, iy)};
+        *v++ = SDL_Vertex{SDL_FPoint{ox, oy}, co, uv(ox, oy)};
     }
-    for (size_t i = 0; i < n; i++) {
-        size_t j = (i + 1) % n;
-        int in_i = first_in + (int)i * 2, out_i = in_i + 1;
-        int in_j = first_in + (int)j * 2, out_j = in_j + 1;
-        add_tri(center, in_i, in_j);
-        add_quad(in_i, out_i, out_j, in_j);
+    for (size_t i = 0; i < n; i++, q += 9) {
+        const size_t j = i + 1 == n ? 0 : i + 1;
+        const int in_i = first_in + (int)i * 2, out_i = in_i + 1;
+        const int in_j = first_in + (int)j * 2, out_j = in_j + 1;
+        q[0] = center; q[1] = in_i; q[2] = in_j;
+        q[3] = in_i; q[4] = out_i; q[5] = out_j;
+        q[6] = in_i; q[7] = out_j; q[8] = in_j;
     }
 }
-
-SDL_Color solid_color(float, float, const void* ctx) { return *(const SDL_Color*)ctx; }
 
 struct GradCtx { SDL_Color a, b; float start, len; bool vertical; };
 SDL_Color grad_color(float x, float y, const void* ctx) {

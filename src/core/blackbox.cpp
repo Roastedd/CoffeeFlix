@@ -17,6 +17,9 @@
 #include "core/util.hpp"
 #include "logger/logger.hpp"
 #include "platform/platform.hpp"
+#ifdef __WIIU__
+#include "platform/wiiu/crash_wiiu.hpp"
+#endif
 
 namespace blackbox {
 
@@ -77,6 +80,9 @@ void tick(State& s) {
         ms % 1000, (unsigned)beat.frames, beat.phase ? beat.phase : "none", (unsigned)beat.phase_ms_ago, (unsigned)log.called,
         (unsigned)log.queued, (unsigned)log.written);
     if (used < RECORD - 1) used += platform::describe_gpu(record + used, RECORD - used);
+#ifdef __WIIU__
+    if (used < RECORD - 1) used += platform::crash::describe_heap(record + used, RECORD - used);
+#endif
     if (used < RECORD - 1) used += iomark::describe(record + used, RECORD - used);
     if (used < RECORD - 1) used += cpu::where(record + used, RECORD - used);
     s.lengths[n % SLOTS] = used;

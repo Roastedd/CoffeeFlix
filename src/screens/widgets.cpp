@@ -206,10 +206,13 @@ float shelf(Id id, float x, float y, const ShelfSpec& s, Page* page) {
 
     Id group = ui::id(id, "items");
     if (s.loading && s.count == 0) {
-        for (int i = 0; i < 6 && x + i * (iw + gap) < ui::W; i++) {
+        const bool on_screen = y < ui::H + 20 && y + total_h > -20;  // (one below the page isn't asked for yet, and stays grey)
+        for (int i = 0; i < (on_screen ? 6 : 1) && x + i * (iw + gap) < ui::W; i++) {
             Rect r(x + i * (iw + gap), y, iw, ih);
-            skeleton(r, radius_for(s.shape, r));
-            skeleton(Rect(r.x, r.b() + 14, iw * 0.7f, 16), 6);
+            if (on_screen) {
+                skeleton(r, radius_for(s.shape, r));
+                skeleton(Rect(r.x, r.b() + 14, iw * 0.7f, 16), 6);
+            }
             if (i == 0) loading_placeholder(ui::id(group, (int64_t)0), r, radius_for(s.shape, r), group, s.placeholder_default);
         }
         return y + total_h - h0;

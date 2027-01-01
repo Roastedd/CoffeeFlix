@@ -16,10 +16,13 @@
 #include <gx2/event.h>
 #include <nn/ac.h>
 #include <nn/act.h>
+#include <nn/swkbd.h>
 #include <nn/nets2/somemopt.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <sys/socket.h>
+extern "C" void __wut_socket_fini_devoptab(void);
+extern "C" void socket_lib_finish(void);  // nsysnet's (its own header and the C library's sockets don't go together)
 #include <vpad/input.h>
 #include <padscore/kpad.h>
 #include <padscore/wpad.h>
@@ -40,6 +43,7 @@
 #include <mutex>
 #include <thread>
 
+#include "core/held_guard.hpp"
 #include "core/http.hpp"
 #include "core/pointer_filter.hpp"
 #include "core/i18n.hpp"
@@ -49,6 +53,7 @@
 #include "crash_wiiu.hpp"
 #include "logger/logger.hpp"
 #include "platform/text_input.hpp"
+#include "platform/wiiu/cond_wait_wiiu.hpp"
 
 // Our FFmpeg's socket hook (tools/patches/ffmpeg/0002-tcp-socket-setup-hook.patch).
 extern "C" void (*ff_tcp_socket_setup)(int fd);
@@ -88,7 +93,7 @@ int g_main_priority = 16;
 constexpr uint32_t SOCKET_POOL_SIZE = 0x300000;  // the most somemopt() accepts
 constexpr int SOCKET_RCVBUF = 256 * 1024;        // ~5 MB/s at 50 ms round trips
 std::atomic<bool> g_pool_ready{false};
-std::atomic<bool> g_pool_thread_done{false};
+std::atomic<bool> g_pool_thread_done{true};  // false while the thread that lends the memory is inside the call
 int g_pool_bytes = 0;
 
 // The address the console was given. Asking for it is a call to the network core (IOS), which answers
@@ -101,12 +106,82 @@ std::atomic<bool> g_net_stop{false}, g_net_done{true};
 std::atomic<bool> g_away{false};
 std::atomic<bool> g_gpu_probe_ok{true};
 
+// The console does not join the network again by itself once the connection is lost: the app that asked for it has to ask again. Until it
+// did, everything failed until the app was started anew. Lost: there was a connection, and for a few looks in a row there is none.
+std::atomic<bool> g_net_lost{false};
+std::atomic<bool> g_connect_done{false};  // the first connection was made, or given up
+constexpr int LOST_LOOKS = 3;             // two seconds apart: a moment without an address is not a lost connection
+
+bool ac_connected(bool& connected) {
+    connected = false;
+    return (bool)nn::ac::IsApplicationConnected(&connected);
+}
+
+// Whether asking for a connection is still under way. Never the blocking nn::ac::Connect(): without an access point it may not come back
+// for a minute or more, and a call that is still inside the system's network service as the process ends is what a console stuck on its
+// loading screen looks like.
+bool ac_connecting() {
+    nn::ac::Status status = nn::ac::STATUS_FAILED;
+    return nn::ac::GetConnectStatus(&status) && status == nn::ac::STATUS_PROCESSING;
+}
+
+// Gives the connection back and waits until the system says that is done (it answers the request first and closes afterwards).
+void ac_close(int wait_ms, bool closing) {
+    if (!nn::ac::Close()) return;
+    for (int waited = 0; waited < wait_ms && (closing || !g_net_stop); waited += 20) {
+        nn::ac::Status status = nn::ac::STATUS_FAILED;
+        if (!nn::ac::GetCloseStatus(&status) || status != nn::ac::STATUS_PROCESSING) return;
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    if (closing) trail::step("network: the system was still closing the connection after %d ms", wait_ms);
+}
+
 void net_watch() {
+    set_thread_name("network watch");
+    bool had_connection = false;  // an address was seen in this run
+    bool flag_works = false;      // "connected" was seen true with an address: only then does false mean something
+    int down = 0, tries = 0;
+    double next_try = 0, asked_at = 0;
     while (!g_net_stop) {
-        if (!g_away) {  // the network is the system's while the app is not in front
+        if (!g_away && g_connect_done) {  // the network is the system's while the app is not in front
             uint32_t ip = 0;
             if (!nn::ac::GetAssignedAddress(&ip)) ip = 0;
-            g_ip_now = ip;
+            bool connected = false;
+            const bool answered = ac_connected(connected);
+            if (ip && answered && connected) flag_works = true;
+            const bool up = ip != 0 && (!flag_works || !answered || connected);
+            const double now = util::now_seconds();
+            g_ip_now = up ? ip : 0;
+            if (up) {
+                if (g_net_lost || !had_connection)
+                    log_message(LOG_OK, "Platform", "%s: IP %u.%u.%u.%u", had_connection ? "Connected to the network again" : "Connected to the network",
+                                ip >> 24, (ip >> 16) & 255, (ip >> 8) & 255, ip & 255);
+                if (g_net_lost) trail::step("network: connected again");
+                had_connection = true;
+                g_net_lost = false;
+                down = tries = 0;
+                next_try = asked_at = 0;
+            } else if (++down >= LOST_LOOKS) {
+                if (had_connection && !g_net_lost) {
+                    log_message(LOG_WARNING, "Platform", "The network connection is lost (address %08x, connected %d)", (unsigned)ip, (int)connected);
+                    trail::step("network: connection lost");
+                    g_net_lost = true;
+                }
+                if (asked_at > 0) {  // asked for: how that went
+                    if (!ac_connecting() || now - asked_at > 40) {
+                        nn::ac::ErrorCode why = 0;
+                        nn::ac::GetLastErrorCode(&why);
+                        if (tries <= 5) log_message(LOG_WARNING, "Platform", "No connection to the network yet (try %d, error %u)", tries, (unsigned)why);
+                        ac_close(3000, false);
+                        asked_at = 0;
+                        next_try = util::now_seconds() + (tries < 4 ? 5 : tries < 12 ? 20 : 60);
+                    }
+                } else if (now >= next_try && !g_net_stop && !g_away) {
+                    tries++;
+                    if (nn::ac::ConnectAsync()) asked_at = now;
+                    else next_try = now + 10;
+                }
+            }
         }
         for (int i = 0; i < 20 && !g_net_stop; i++) std::this_thread::sleep_for(std::chrono::milliseconds(100));
     }
@@ -121,10 +196,12 @@ void donate_socket_pool() {
     const int before = somemopt(SOMEMOPT_REQUEST_GET_BYTES_USED, nullptr, 0, SOMEMOPT_FLAGS_NONE);
     if (before > 0) log_message(LOG_WARNING, "Platform", "The socket memory pool was already set up before ours: %d KB", before / 1024);
     // SOMEMOPT_REQUEST_INIT only returns when the stack shuts down: it gets its own thread.
+    g_pool_thread_done = false;
     std::thread([pool] {
         const int answer = somemopt(SOMEMOPT_REQUEST_INIT, pool, SOCKET_POOL_SIZE, SOMEMOPT_FLAGS_BIG_BUFFERS);
-        // Returning at once, with an error, means the donation was refused; returning later is the stack shutting down.
-        if (answer != 0) log_message(LOG_WARNING, "Platform", "The socket memory pool donation ended with %d", answer);
+        // Returning at once, with an error, means the donation was refused; returning later is the stack shutting down. Nothing is said
+        // then: the app is at its very end, and a line for the log would be written to a card that is being let go of.
+        if (answer != 0 && !g_net_stop) log_message(LOG_WARNING, "Platform", "The socket memory pool donation ended with %d", answer);
         g_pool_thread_done = true;
     }).detach();
     // Sockets opened before the donation lands get small buffers, so wait for it (up to a
@@ -190,19 +267,34 @@ TextInputOptions g_keyboard_options;
 bool g_keyboard_due = false;
 int g_keyboard_tries = 0;
 double g_keyboard_asked = 0;
+double g_keyboard_closed = 0;          // when the app was done with it
+held_guard::EmptyLine g_keyboard_line;  // B on an empty line closes it
 
-// Asked of the window it was opened over: without one SDL answers "no" whatever is on the screen, and a keyboard that is up would be taken
-// for one that never came.
+// Asked of the window it was opened over: without one SDL answers "no" whatever is on the screen, and the keyboard was then taken for one
+// that never came, closed and asked for again every second and a half, and given up after three tries.
 SDL_Window* g_keyboard_window = nullptr;
 bool keyboard_shown() { return g_keyboard_window && SDL_IsScreenKeyboardShown(g_keyboard_window); }
+bool g_keyboard_seen = false;  // this one has been up
+
+void keyboard_over(const char* how) {
+    log_message(LOG_OK, "Platform", "Keyboard closed: %s", how);
+    g_keyboard_closed = util::now_seconds();
+}
 
 void show_keyboard() {
-    if (g_text_state != TEXT_ACTIVE) {
-        g_keyboard_due = false;
-        return;
-    }
     const bool shown = keyboard_shown();
     const double now = util::now_seconds();
+    if (g_text_state != TEXT_ACTIVE) {
+        g_keyboard_due = false;
+        // It fades out in a fraction of a second. One that is still there was asked to go while it was coming up, and would lie over the
+        // GamePad's picture for good: nothing gives it the controllers any more.
+        if (shown && now - g_keyboard_closed > 1.0) {
+            log_message(LOG_WARNING, "Platform", "The system keyboard is still there: closing it again");
+            g_keyboard_closed = now;
+            SDL_StopTextInput();
+        }
+        return;
+    }
     if (g_keyboard_due) {
         if (shown && now - g_keyboard_asked < 3.0) return;  // the one before, on its way out
         g_keyboard_due = false;
@@ -216,11 +308,16 @@ void show_keyboard() {
         SDL_WiiUSetSWKBDPasswordMode(opts.password ? SDL_WIIU_SWKBD_PASSWORD_MODE_FADE : SDL_WIIU_SWKBD_PASSWORD_MODE_SHOW);
         SDL_WiiUSetSWKBDShowWordSuggestions(opts.password || opts.url ? SDL_FALSE : SDL_TRUE);
         SDL_WiiUSetSWKBDHighlightInitialText(SDL_TRUE);
+        const double asked = now;
         SDL_StartTextInput();
         g_keyboard_asked = util::now_seconds();  // the first one is made here, which takes a while: that doesn't count as not coming
+        if (g_keyboard_asked - asked > 0.3)
+            log_message(LOG_OK, "Platform", "Making the keyboard took %d ms", (int)((g_keyboard_asked - asked) * 1000));
         return;
     }
     if (shown || g_collecting) {
+        if (!g_keyboard_seen) log_message(LOG_OK, "Platform", "Keyboard up after %d ms", (int)((now - g_keyboard_asked) * 1000));
+        g_keyboard_seen = true;
         g_keyboard_asked = now;
         return;
     }
@@ -228,6 +325,7 @@ void show_keyboard() {
     if (g_keyboard_tries >= 3) {
         log_message(LOG_WARNING, "Platform", "The system keyboard did not come up: giving up");
         g_text_state = TEXT_CANCELLED;
+        keyboard_over("it never came up");
         SDL_StopTextInput();
         return;
     }
@@ -251,11 +349,13 @@ void pump_sdl_events() {
                 case SDL_WIIU_SYSWM_SWKBD_OK_FINISH_EVENT:
                     g_collecting = false;
                     if (g_text_state == TEXT_ACTIVE) g_text_state = TEXT_DONE;
+                    keyboard_over("OK");
                     SDL_StopTextInput();
                     break;
                 case SDL_WIIU_SYSWM_SWKBD_CANCEL_EVENT:
                     g_collecting = false;
                     if (g_text_state == TEXT_ACTIVE) g_text_state = TEXT_CANCELLED;
+                    keyboard_over("Cancel");
                     SDL_StopTextInput();
                     break;
                 default: break;
@@ -474,19 +574,27 @@ void register_lifecycle_callbacks() {
 
 }  // namespace
 
-// Connecting to the network, and the memory for its sockets, from a thread of their own: nn::ac::Connect() answers when
-// the connection is up or has failed, which with a router that is off, a wrong password or a slow wake-up can take
-// half a minute or more, and the app sat in the Wii U Menu's loading screen the whole time (before ProcUI, so even HOME
-// did nothing). The app starts when it is done or after a few seconds, and goes on without the network if it isn't.
-std::atomic<bool> g_connect_done{false};
+// Connecting to the network, and the memory for its sockets, from a thread of their own: the connection is up or has failed after a
+// moment, which with a router that is off, a wrong password or a slow wake-up can take half a minute or more, and the app sat in the
+// Wii U Menu's loading screen the whole time (before ProcUI, so even HOME did nothing). The app starts when it is done or after a few
+// seconds, and goes on without the network if it isn't; net_watch() goes on trying.
 nn::ac::ConfigIdNum g_config_id;
 
 void connect_thread() {
     set_thread_name("network connect");
     trail::step("network: connecting");
-    g_ac_ok = nn::ac::Connect(g_config_id);
-    trail::step("network: %s", g_ac_ok ? "connected" : "not connected");
-    donate_socket_pool();
+    const bool asked = (bool)nn::ac::ConnectAsync(g_config_id);
+    uint32_t ip = 0;
+    for (int waited = 0; waited < 40000 && !g_net_stop; waited += 50) {
+        if (!nn::ac::GetAssignedAddress(&ip)) ip = 0;
+        bool connected = false;
+        if (ip && (!ac_connected(connected) || connected)) break;
+        if (waited >= 1000 && !ac_connecting()) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    g_ac_ok = ip != 0;
+    trail::step("network: %s%s", g_ac_ok ? "connected" : "not connected", asked ? "" : " (the request was refused)");
+    if (!g_net_stop) donate_socket_pool();
     trail::step("network: socket memory done");
     g_connect_done = true;
 }
@@ -499,6 +607,7 @@ bool init() {
     trail::step("platform: start");
     g_main_priority = OSGetThreadPriority(OSGetCurrentThread());
     log_message(LOG_OK, "Platform", "Main thread: priority %d on core %u", g_main_priority, OSGetCoreId());
+    check_timed_waits();
     // The system's process loop first: HOME works from the first moment, whatever the rest waits for.
     WHBProcInit();
     register_lifecycle_callbacks();
@@ -542,6 +651,7 @@ bool init() {
     for (auto& b : g_rumble_pattern) b = 0xFF;
     IMIsDimEnabled(&g_dim_was_on);
     IMIsAPDEnabled(&g_apd_was_on);
+    volumes(nullptr, 0);  // looks at the card once, now that nothing else is using it
     trail::step("platform ready");
     return true;
 }
@@ -550,6 +660,48 @@ void post_video_init(SDL_Window* window, SDL_Renderer*) {
     g_keyboard_window = window;
     SDL_EventState(SDL_SYSWMEVENT, SDL_ENABLE);
     SDL_StopTextInput();
+    log_timed_waits();
+}
+
+// Everything this app has in the console's network service is ended here, in order, before the process ends, and nothing is waited for
+// without a limit. The C library's own end of the app (__fini_wut_socket) asks for the connection to be closed and goes on at once: a
+// connection that was lost, or was being made again, was then still being worked on while the process ended.
+//   1. the address watcher and the first connection: told to stop, they make no new request;
+//   2. the socket library: every call that is still in it comes back, and with it the thread that lends the sockets their memory;
+//   3. the connection itself: given back, and waited for until the system says it is closed.
+void close_network() {
+    static std::atomic<bool> asked{false};
+    if (asked.exchange(true)) return;
+    const double began = util::now_seconds();
+    const auto wait = [](const std::atomic<bool>& done, int ms) {
+        for (int i = 0; i < ms / 10 && !done; i++) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        return done.load();
+    };
+    g_net_stop = true;
+    wait(g_net_done, 500);
+    wait(g_connect_done, 500);
+    trail::step("network: closing the sockets");
+    cut_network();
+    if (!wait(g_pool_thread_done, 500)) trail::step("network: the socket memory is still in use");
+    // A thread that is still inside the network service (it did not answer it) would be cut off by Finalize, and the main thread would
+    // only join it in there.
+    if (!g_connect_done || !g_net_done) {
+        trail::step("network: the connection is left as it is, the system's network service does not answer");
+        return;
+    }
+    trail::step("network: closing the connection");
+    static std::atomic<bool> closed{false};
+    std::thread([] {
+        set_thread_name("network close");
+        bool connected = false;
+        const bool answered = ac_connected(connected);
+        if (!answered || connected || ac_connecting()) ac_close(2000, true);
+        nn::ac::Finalize();  // ours, and the one the C library made at the start
+        nn::ac::Finalize();
+        closed = true;
+    }).detach();
+    const bool done = wait(closed, 3000);
+    trail::step(done ? "network: closed (%.0f ms)" : "network: the connection did not close in time (%.0f ms)", (util::now_seconds() - began) * 1000);
 }
 
 void shutdown() {
@@ -575,16 +727,7 @@ void shutdown() {
     g_pad_wanted = PadOutputs();
     KPADShutdown();
     WHBProcShutdown();
-    // The address watcher first: nothing may ask the network settings once they are finalized. It is not
-    // waited for long (a call to a wedged network core could take a while): by then it is told to stop.
-    g_net_stop = true;
-    for (int i = 0; i < 30 && !g_net_done; i++) std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    trail::step("platform: network settings");
-    // Not while the connection is still being made, nor while the address watcher is inside nn::ac (it gave up waiting above: that call took
-    // seconds when the network core was busy, as it is after HOME): Finalize under a thread that is inside it is a crash, and the process ends
-    // right after anyway.
-    if (g_connect_done && g_net_done) nn::ac::Finalize();
-    else log_message(LOG_WARNING, "Platform", "nn::ac::Finalize skipped: a thread is still inside the network settings");
+    close_network();
     trail::step("platform: done");
 }
 
@@ -624,6 +767,20 @@ std::string memory_summary() {
     const struct mallinfo m = mallinfo();
     return util::fmt("%u KB in use of %u KB taken from the system, %u KB free in it", (unsigned)m.uordblks / 1024, (unsigned)m.arena / 1024,
                      (unsigned)m.fordblks / 1024);
+}
+void cut_network() {
+    static std::atomic<bool> asked{false}, done{false};
+    if (asked.exchange(true)) return;
+    // Closing the socket library's own handle ends every call that waits in it, in all threads: the log of GitHub #80 shows stuck
+    // transfers and the socket memory thread come back the moment it goes. The runtime does the same as the process ends, but by then
+    // nobody waits for those threads any more. From a thread of its own, should this one not come back either.
+    std::thread([] {
+        set_thread_name("network cut");
+        socket_lib_finish();
+        done = true;
+    }).detach();
+    for (int i = 0; i < 50 && !done; i++) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    trail::step("network cut%s", done ? "" : ": no answer yet");
 }
 void end_process(int code) {
     std::fflush(nullptr);
@@ -827,6 +984,23 @@ void poll(RawInput& raw) {
         else if (other_used) { g_last_input_pad = false; g_last_input_wiimote = wiimote_active; }
     }
 
+    static held_guard::State held;
+    held_guard::step(held, keyboard_open, raw);  // what is down as the keyboard goes is not a press for the app
+
+    // B with nothing to delete closes the keyboard, before it sees the press. Not with a Japanese one, whose line is empty as well while
+    // the word being composed isn't.
+    bool empty_line = false;
+    static const bool japanese = system_language() == "ja";
+    if (keyboard_open && !g_collecting && !japanese && keyboard_shown()) {
+        const char16_t* line = nn::swkbd::GetInputFormString();
+        empty_line = line && !line[0];
+    }
+    if (held_guard::closes(g_keyboard_line, empty_line, (raw.held & bit(BTN_B)) != 0, util::now_seconds()) && g_text_state == TEXT_ACTIVE) {
+        g_text_state = TEXT_CANCELLED;
+        keyboard_over("B on an empty line");
+        SDL_StopTextInput();
+    }
+
     // Pumping SDL also runs the swkbd state machine (text arrives as events).
     pump_sdl_events();
     show_keyboard();
@@ -873,13 +1047,18 @@ std::string user_id() {
     return id;
 }
 
+// My Media asks every frame, on the main thread, and a lookup on the card waits for whatever the card is doing: 27 s in one frame
+// while its free space was counted. Neither folder comes or goes while the app runs, so the card is asked once. (The labels are made
+// each time: the language can change.)
 int volumes(Volume* out, int max) {
+    static const bool has_app = util::dir_exists("/vol/external01/wiiu/apps/coffeeflix");
+    static const bool has_card = util::dir_exists("/vol/external01");
     int n = 0;
-    auto add = [&](const char* label, const char* path, int icon) {
-        if (n < max && util::dir_exists(path)) out[n++] = Volume{label, path, icon};
+    auto add = [&](bool exists, const char* label, const char* path, int icon) {
+        if (n < max && exists) out[n++] = Volume{label, path, icon};
     };
-    add(tr("CoffeeFlix folder"), "/vol/external01/wiiu/apps/coffeeflix", 0xe2c7);
-    add(tr("SD Card"), "/vol/external01", 0xe623);
+    add(has_app, tr("CoffeeFlix folder"), "/vol/external01/wiiu/apps/coffeeflix", 0xe2c7);
+    add(has_card, tr("SD Card"), "/vol/external01", 0xe623);
     return n;
 }
 
@@ -913,6 +1092,7 @@ bool cjk_font(CjkFont which, FontFile& out) {
 }
 
 bool network_connected() { return g_ip_now != 0; }
+bool network_lost() { return g_net_lost; }
 
 std::string ip_address() {
     const uint32_t ip = g_ip_now;
@@ -1039,8 +1219,11 @@ void text_input_start(const TextInputOptions& opts) {
     g_collecting = false;
     g_keyboard_options = opts;
     g_text_state = TEXT_ACTIVE;
+    g_keyboard_line = held_guard::EmptyLine();
+    log_message(LOG_OK, "Platform", "Keyboard asked for");
     g_keyboard_due = true;  // show_keyboard() asks for it once the last one has gone
     g_keyboard_tries = 0;
+    g_keyboard_seen = false;
     g_keyboard_asked = util::now_seconds();
     if (!keyboard_shown()) show_keyboard();
 }
@@ -1049,8 +1232,13 @@ TextInputState text_input_state() { return g_text_state; }
 const std::string& text_input_value() { return g_text; }
 bool text_input_native() { return true; }
 
+bool text_input_showing() { return g_text_state == TEXT_ACTIVE || keyboard_shown(); }
+
 void text_input_cancel() {
-    if (g_text_state == TEXT_ACTIVE) SDL_StopTextInput();
+    if (g_text_state == TEXT_ACTIVE) {
+        keyboard_over("by the app");
+        SDL_StopTextInput();
+    }
     g_text_state = TEXT_IDLE;
 }
 
@@ -1146,3 +1334,11 @@ void save_screenshot(SDL_Renderer*, const char*) {}
 void record_frame(SDL_Renderer*) {}
 
 }  // namespace platform
+
+// In place of the C library's own (a weak symbol), which runs as the process ends, whichever way it does: that one asks for the connection
+// to be closed on the ending thread, without a limit and without waiting for it to be done.
+extern "C" void __fini_wut_socket(void) {
+    platform::close_network();
+    __wut_socket_fini_devoptab();
+    trail::step("process: the network is gone, the rest is the system's");
+}
