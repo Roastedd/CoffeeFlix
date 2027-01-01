@@ -191,12 +191,17 @@ bool g_keyboard_due = false;
 int g_keyboard_tries = 0;
 double g_keyboard_asked = 0;
 
+// Asked of the window it was opened over: without one SDL answers "no" whatever is on the screen, and a keyboard that is up would be taken
+// for one that never came.
+SDL_Window* g_keyboard_window = nullptr;
+bool keyboard_shown() { return g_keyboard_window && SDL_IsScreenKeyboardShown(g_keyboard_window); }
+
 void show_keyboard() {
     if (g_text_state != TEXT_ACTIVE) {
         g_keyboard_due = false;
         return;
     }
-    const bool shown = SDL_IsScreenKeyboardShown(nullptr);
+    const bool shown = keyboard_shown();
     const double now = util::now_seconds();
     if (g_keyboard_due) {
         if (shown && now - g_keyboard_asked < 3.0) return;  // the one before, on its way out
@@ -212,6 +217,7 @@ void show_keyboard() {
         SDL_WiiUSetSWKBDShowWordSuggestions(opts.password || opts.url ? SDL_FALSE : SDL_TRUE);
         SDL_WiiUSetSWKBDHighlightInitialText(SDL_TRUE);
         SDL_StartTextInput();
+        g_keyboard_asked = util::now_seconds();  // the first one is made here, which takes a while: that doesn't count as not coming
         return;
     }
     if (shown || g_collecting) {
@@ -540,7 +546,8 @@ bool init() {
     return true;
 }
 
-void post_video_init(SDL_Window*, SDL_Renderer*) {
+void post_video_init(SDL_Window* window, SDL_Renderer*) {
+    g_keyboard_window = window;
     SDL_EventState(SDL_SYSWMEVENT, SDL_ENABLE);
     SDL_StopTextInput();
 }
@@ -1035,7 +1042,7 @@ void text_input_start(const TextInputOptions& opts) {
     g_keyboard_due = true;  // show_keyboard() asks for it once the last one has gone
     g_keyboard_tries = 0;
     g_keyboard_asked = util::now_seconds();
-    if (!SDL_IsScreenKeyboardShown(nullptr)) show_keyboard();
+    if (!keyboard_shown()) show_keyboard();
 }
 
 TextInputState text_input_state() { return g_text_state; }

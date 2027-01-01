@@ -156,7 +156,9 @@ const Reg* pick(const std::vector<Reg>& v, const Reg& from, int dx, int dy, int 
         }
         float score = primary + ortho_gap * 3.0f + center_diff * 0.15f;
         // Strongly prefer staying in the same group when overlapping.
-        if (c.group == from.group && ortho_gap == 0) score *= 0.8f;
+        // Left and right much more so: a button at the far end of a row goes back along that row, not to a tile just below it (the Games
+        // tab's Refresh, from which the filters could not be reached: GitHub #96).
+        if (c.group == from.group && ortho_gap == 0) score *= dx ? 0.2f : 0.8f;
         if (score < best_score) {
             best_score = score;
             best = &c;
