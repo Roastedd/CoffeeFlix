@@ -44,7 +44,7 @@ struct Method { bool ok() const { return true; } };
 
 static void throwing() {
     CHECK(!tasks::failed_result<std::string>("x"));             // "" is "no error" to the updater
-    CHECK(!tasks::failed_result<std::shared_ptr<Page>>("x"));   // followed at once by the IPTV page
+    CHECK(!tasks::failed_result<std::shared_ptr<Page>>("x"));   // followed at once by the page
     CHECK(!tasks::failed_result<int>("x"));
     CHECK(!tasks::failed_result<Method>("x"));
     CHECK(tasks::failed_result<Reason>("x")->error == "x");

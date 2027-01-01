@@ -20,6 +20,7 @@ constexpr uint32_t bit(Button b) { return 1u << b; }
 
 struct RawInput {
     uint32_t held = 0;
+    uint32_t tapped = 0;  // went down since the last frame, also when it is up again by now (a frame can take longer than a press)
     float lx = 0, ly = 0, rx = 0, ry = 0;   // -1..1, +y = up
     bool touch = false;
     float tx = 0, ty = 0;                    // logical 1280x720

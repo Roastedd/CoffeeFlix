@@ -25,6 +25,22 @@ int main() {
         if (keyboard) raw = RawInput();
         input_update(in, raw, 1 / 60.0f);
     };
+    // A press shorter than a frame (a slow moment): it went down and up between two reads.
+    {
+        Input slow;
+        RawInput raw;
+        raw.tapped = bit(BTN_A);
+        input_update(slow, raw, 0.3f);
+        check(slow.pressed_(BTN_A) && slow.rep(BTN_A) && !slow.down(BTN_A) && (slow.released & bit(BTN_A)), "a press between two frames counts, and is over");
+        input_update(slow, RawInput(), 0.3f);
+        check(!slow.pressed_(BTN_A), "once");
+        raw.held = raw.tapped = bit(BTN_B);
+        input_update(slow, raw, 0.3f);
+        check(slow.pressed_(BTN_B) && slow.down(BTN_B) && !slow.released, "a press that is still down is one press");
+        raw.tapped = 0;
+        input_update(slow, raw, 0.3f);
+        check(!slow.pressed_(BTN_B), "and not another one in the next frame");
+    }
     frame(false, bit(BTN_A));
     check(in.pressed_(BTN_A), "A opens the keyboard");
     for (int i = 0; i < 5; i++) frame(true, 0);

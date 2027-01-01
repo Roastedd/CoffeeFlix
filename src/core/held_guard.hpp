@@ -28,6 +28,7 @@ inline void step(State& s, bool away, RawInput& raw) {
     s.left = s.left && left;
     s.right = s.right && right;
     raw.held &= ~s.buttons;
+    raw.tapped &= ~s.buttons;
     if (s.touch) raw.touch = false;
     if (s.left) raw.lx = raw.ly = 0;
     if (s.right) raw.rx = raw.ry = 0;

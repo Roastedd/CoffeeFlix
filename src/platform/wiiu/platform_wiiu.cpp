@@ -640,6 +640,8 @@ bool init() {
     }
     KPADInit();
     WPADEnableURCC(true);  // Pro Controller support
+    VPADSetButtonProcMode(VPAD_CHAN_0, VPAD_BUTTON_PROC_MODE_TIGHT);  // every press is kept until it is read: see poll()
+    for (int ch = 0; ch < 4; ch++) KPADSetButtonProcMode((KPADChan)ch, KPAD_BUTTON_PROC_MODE_TIGHT);
     if (g_connect_done && nn::ac::GetAssignedAddress(&g_ip)) {
         log_message(LOG_OK, "Platform", "IP %u.%u.%u.%u", g_ip >> 24, (g_ip >> 16) & 255, (g_ip >> 8) & 255, g_ip & 255);
     } else {
@@ -878,9 +880,14 @@ void poll(RawInput& raw) {
     raw = RawInput();
     const bool keyboard_open = g_text_state == TEXT_ACTIVE;
 
-    VPADStatus fresh{};
+    // Every sample since the last frame, the newest first, with the presses of each ("tight", set in init): by default the system throws away
+    // what happens between two reads, and in a slow moment a short press of A fell between two frames and was never seen.
+    VPADStatus samples[16]{};
+    VPADStatus& fresh = samples[0];
     VPADReadError verr;
-    if (VPADRead(VPAD_CHAN_0, &fresh, 1, &verr) > 0 && verr == VPAD_READ_SUCCESS) {
+    if (const int n = (int)VPADRead(VPAD_CHAN_0, samples, 16, &verr); n > 0 && verr == VPAD_READ_SUCCESS) {
+        for (int i = 1; i < std::min(n, 16); i++) fresh.trigger |= samples[i].trigger;
+        raw.tapped |= map_vpad(fresh.trigger);
         g_vpad = fresh;
         g_vpad_ok = true;
         if (keyboard_open) {
@@ -928,9 +935,24 @@ void poll(RawInput& raw) {
     const bool pad_used = raw.held != 0 || raw.touch || std::fabs(raw.lx) > 0.4f || std::fabs(raw.ly) > 0.4f;
     bool wiimote_active = false;
     for (int ch = 0; ch < 4; ch++) {
-        KPADStatus fresh_k{};
+        static KPADStatus samples_k[16];
+        KPADStatus& fresh_k = samples_k[0];
         KPADError kerr;
-        if (KPADReadEx((KPADChan)ch, &fresh_k, 1, &kerr) > 0 && kerr == KPAD_ERROR_OK) {
+        if (const int n = (int)KPADReadEx((KPADChan)ch, samples_k, 16, &kerr); n > 0 && kerr == KPAD_ERROR_OK) {
+            for (int i = 0; i < std::min(n, 16); i++) {
+                const KPADStatus& s = samples_k[i];
+                switch (s.extensionType) {
+                    case WPAD_EXT_PRO_CONTROLLER: raw.tapped |= map_pro(s.pro.trigger); break;
+                    case WPAD_EXT_CLASSIC:
+                    case WPAD_EXT_MPLUS_CLASSIC: raw.tapped |= map_classic(s.classic.trigger) | map_wiimote(s.trigger); break;
+                    default: raw.tapped |= map_wiimote(s.trigger); break;
+                }
+                if (i == 0) continue;  // what the system keyboard gets is one sample: with every press in it
+                fresh_k.trigger |= s.trigger;
+                if (s.extensionType != fresh_k.extensionType) continue;
+                if (s.extensionType == WPAD_EXT_PRO_CONTROLLER) fresh_k.pro.trigger |= s.pro.trigger;
+                else if (s.extensionType == WPAD_EXT_CLASSIC || s.extensionType == WPAD_EXT_MPLUS_CLASSIC) fresh_k.classic.trigger |= s.classic.trigger;
+            }
             g_kpad[ch] = fresh_k;
             g_kpad_ok[ch] = true;
             if (keyboard_open) SDL_WiiUSetSWKBDKPAD(ch, &fresh_k);
