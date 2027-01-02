@@ -71,7 +71,7 @@ const Choice VIDEO_DECODING{"video_decoding", {0, 1, 2}, {N_("Hardware"), N_("Ha
 // plays in software by itself.
 const Choice VIDEO_DECODING_ANDROID{"video_decoding", {0, 2}, {N_("Hardware"), N_("Software")}, 0};
 // Developers: video downloads at once (player/http_io.cpp; 0: its default).
-const Choice DEV_CONNECTIONS{"dev_connections", {0, 2, 4, 6}, {"Default (3)", "2", "4", "6"}, 0};
+const Choice DEV_CONNECTIONS{"dev_connections", {0, 2, 3, 4, 6}, {"Default (4)", "2", "3", "4", "6"}, 0};
 // Where the sound plays (app/pad_views.cpp): the Wii U can send it to the TV, the GamePad, or both.
 const Choice SOUND_OUTPUT{"sound_output", {0, 1, 2}, {N_("TV and GamePad"), N_("TV only"), N_("GamePad only")}, 0};
 // The GamePad remote (app/pad_views.cpp): its screen goes to sleep after this long without a touch or

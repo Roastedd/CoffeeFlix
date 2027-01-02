@@ -17,6 +17,7 @@ namespace {
 constexpr const char* STYLE_KEY = "greeting_style";
 constexpr const char* LAST_KEY = "greeting_last";       // the line said last, so it isn't said again
 constexpr const char* SEEN_KEY = "last_seen_day";        // the day number the profile was here last
+constexpr int NEW_YEAR_DAYS = 7;                          // "Happy New Year" from January 1st to the 7th
 constexpr int AWAY_DAYS = 7;                              // away this long: "Welcome back"
 constexpr double REPICK_SECONDS = 3600;
 constexpr double STILL_MIN = 0.05, STILL_MAX = 0.90;      // how far into it, to be worth asking about
@@ -49,6 +50,7 @@ const Phrase PLAYFUL_LINES[] = {
     {"unwind", N_("Time to unwind, {name}"), N_("Time to unwind"), EVENING},
     {"still-up", N_("Still up, {name}?"), N_("Still up?"), LATE_NIGHT},
 };
+const Phrase NEW_YEAR = {"new-year", N_("Happy New Year, {name}!"), N_("Happy New Year!"), -1};
 const Phrase WELCOME_BACK = {"welcome-back", N_("Welcome back, {name}"), N_("Welcome back"), -1};
 
 Line say(const Phrase& p, const std::string& name) {
@@ -66,6 +68,12 @@ int day_number() {
     base.tm_min = base.tm_sec = 0;
     base.tm_isdst = -1;
     return (int)(mktime(&base) / 86400);
+}
+
+bool new_year_now() {
+    std::tm lt;
+    util::local_tm(&lt);
+    return is_new_year(lt.tm_mon + 1, lt.tm_mday);
 }
 
 // The newest half-watched thing on a service that shows, if it is worth asking about.
@@ -113,6 +121,8 @@ Band band_now() {
     return lt.tm_hour < 5 ? LATE_NIGHT : lt.tm_hour < 12 ? MORNING : lt.tm_hour < 18 ? AFTERNOON : EVENING;
 }
 
+bool is_new_year(int month, int day) { return month == 1 && day >= 1 && day <= NEW_YEAR_DAYS; }
+
 Style style() {
     const int64_t v = store::get_int(STYLE_KEY, SIMPLE);
     return v == OFF ? OFF : v == PLAYFUL ? PLAYFUL : SIMPLE;
@@ -121,6 +131,10 @@ Style style() {
 std::vector<Line> candidates(const Context& c) {
     std::vector<Line> out;
     if (c.style == OFF) return out;
+    if (c.new_year) {  // in place of the others, in both styles
+        out.push_back(say(NEW_YEAR, c.name));
+        return out;
+    }
     if (c.style == SIMPLE) {
         out.push_back(say(SIMPLE_LINES[c.band], c.name));
         return out;
@@ -184,6 +198,7 @@ const std::string& current() {
     c.style = sty;
     c.band = band;
     c.name = store::profile(profile).name;
+    c.new_year = new_year_now();
     if (sty == PLAYFUL) c.still_title = half_watched();
     // Away for a week or more: "Welcome back", once for the profile this run.
     const int today = day_number();

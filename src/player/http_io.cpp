@@ -27,7 +27,7 @@ namespace player {
 
 namespace {
 
-// The file is fetched as 256 KB ranges, three at a time and ahead of the reader. googlevideo paces
+// The file is fetched as 256 KB ranges, four at a time and ahead of the reader. googlevideo paces
 // each connection to 150-250 KB/s after a first burst, whatever the format's bitrate (measured
 // September 2026 on a 22 MB/s line: one connection 180 KB/s, three 420-640, six 500-1330), and
 // fetching only when FFmpeg asks leaves the demuxer idle for as long as a range takes: the video
@@ -35,6 +35,7 @@ namespace {
 // times sooner than 1 MB ones did. Not more at once: a Wii U's Wi-Fi got no more with six (about
 // 370 KB/s either way), and each download, getting a sixth of it, went quiet for QUIET_SECONDS
 // twenty times as often (a new connection each time): 13 stops in 12 minutes against 2 in 37.
+// Four since January 2027 (the owner's choice, was three): a little more of the pacing, short of what six did.
 constexpr int BUFFER_SIZE = 64 << 10;
 constexpr int64_t CHUNK = 256 << 10;
 // Chunks kept downloaded ahead of the reader: 16 MB, 40 s of 720p60 and a minute of most 1080p30,
@@ -43,7 +44,7 @@ constexpr int64_t AHEAD = 64;
 // The most http_io_keep_ahead() lets a file keep ahead, in bytes: 48 MB on the Wii U, two minutes
 // of 720p60 and over a minute of 1080p60.
 int64_t max_ahead() { return platform::is_wiiu() ? 48 << 20 : 256 << 20; }
-constexpr int CONNECTIONS = 3;
+constexpr int CONNECTIONS = 4;
 std::atomic<int> g_connections{0};  // http_io_set_connections()
 // A separate audio track is a tenth of the video's rate or less: 1 MB is over a minute of it, and
 // it shouldn't take bandwidth from the video.
