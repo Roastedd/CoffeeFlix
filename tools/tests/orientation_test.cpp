@@ -25,6 +25,7 @@ extern "C" {
 #include "platform/platform.hpp"
 #include "player/orientation.hpp"
 #include "player/player.hpp"
+#include "core/thumb_pack.hpp"
 #include "player/thumbnailer.hpp"
 
 static int g_failures = 0;
@@ -195,11 +196,7 @@ static void check_files() {
 static void check_thumbnails() {
     for (const char* name : {"q.mp4", "q90.mp4", "q180.mp4", "q-90.mp4"}) {
         const std::string path = at(name);
-        const unsigned long long key = util::hash64(path);
-        const std::string stale = util::fmt("%s/thumbs/%016llx-64.jpg", g_dir.c_str(), key);
-        util::make_dirs(g_dir + "/thumbs");
-        std::ofstream(stale) << "stale";  // an unrotated still from before
-        std::remove(util::fmt("%s/thumbs/%016llx-64-o1.jpg", g_dir.c_str(), key).c_str());  // an earlier run's
+        player::forget_thumbnail(path);  // an earlier run's
         SDL_Surface* s = player::video_thumbnail(path, 64);
         CHECK(s != nullptr);
         if (!s) continue;
@@ -220,12 +217,14 @@ static void check_thumbnails() {
             }
         }
         SDL_FreeSurface(s);
-        CHECK(!util::file_exists(stale));
-        CHECK(util::file_exists(util::fmt("%s/thumbs/%016llx-64-o1.jpg", g_dir.c_str(), key)));
+        // The second time it comes from the thumbnail pack (one file), the same picture, and no files of its own are made.
+        SDL_Surface* again = player::video_thumbnail(path, 64);
+        CHECK(again && again->w == (odd ? 36 : 64) && again->h == (odd ? 64 : 36) && again->format->format == SDL_PIXELFORMAT_RGBA32);
+        if (again) SDL_FreeSurface(again);
+        CHECK(thumb_pack::count() > 0 && !util::file_exists(g_dir + "/thumbs"));
     }
     // Anamorphic 720x480 at 32:27 is 16:9.
-    for (const char* name : {"ana.mp4", "ana_r90.mp4"})
-        std::remove(util::fmt("%s/thumbs/%016llx-320-o1.jpg", g_dir.c_str(), (unsigned long long)util::hash64(at(name))).c_str());
+    for (const char* name : {"ana.mp4", "ana_r90.mp4"}) player::forget_thumbnail(at(name));
     if (SDL_Surface* s = player::video_thumbnail(at("ana.mp4"), 320)) {
         CHECK(s->w == 320 && s->h == 180);
         SDL_FreeSurface(s);

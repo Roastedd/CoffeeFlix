@@ -31,9 +31,10 @@ with tempfile.TemporaryDirectory() as d:
         shutil.copy(ROOT / rel, root / rel)
     catalogue = json.loads((ROOT / "docs/assets/feature-requests.json").read_text())
     catalogue.append({"id": "zz-test", "category": "Controls", "title": "Test idea <b>", "summary": "Small.", "status": "shipped", "shipped_in": "9.9.9"})
+    catalogue.insert(0, {"id": "zz-start", "category": "Controls", "title": "Pick your start screen", "summary": "Small.", "status": "planned"})
     (root / "docs/assets/feature-requests.json").write_text(json.dumps(catalogue))
     (root / "release").mkdir()
-    (root / "release/features.json").write_text(json.dumps({"9.9.9": ["startup-screen"]}))
+    (root / "release/features.json").write_text(json.dumps({"9.9.9": ["zz-start"]}))
 
     r = js.update(root, "9.9.9", BODY)
     assert r["highlights"][0] == "Your GamePad finally earns its keep: browse on both screens.", r["highlights"]
