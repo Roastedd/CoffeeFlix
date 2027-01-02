@@ -91,6 +91,12 @@ a { color: inherit; }
     radial-gradient(560px 380px at 82% 20%, rgba(255, 95, 109, 0.18), transparent 70%);
 }
 .eyebrow { display: inline-flex; align-items: center; gap: 8px; color: var(--accent); font-weight: 700; font-size: 14px; letter-spacing: .06em; text-transform: uppercase; }
+.news { display: inline-flex; align-items: center; gap: 10px; margin: 0 0 22px; padding: 8px 16px; border: 1px solid var(--line); border-radius: 999px; background: var(--surface); color: var(--text); font-size: 15px; text-decoration: none; }
+.news:hover { border-color: var(--accent); }
+.news b { font-weight: 700; }
+.news span { color: var(--text-2); }
+.news[hidden] { display: none; }
+@media (max-width: 560px) { .news { border-radius: var(--radius); align-items: flex-start; } }
 .hero h1 { font-size: clamp(38px, 6vw, 64px); line-height: 1.05; letter-spacing: -0.03em; margin: 14px 0 18px; max-width: 16ch; }
 .hero h1 .grad { background: var(--grad); -webkit-background-clip: text; background-clip: text; color: transparent; }
 .lede { color: var(--text-2); font-size: clamp(17px, 2vw, 20px); max-width: 58ch; margin: 0 0 30px; }
@@ -183,7 +189,8 @@ footer a { color: var(--text-2); }
   <div class="hero">
     <div class="aurora" aria-hidden="true"><i></i><i></i><i></i></div>
     <div class="wrap">
-      <span class="eyebrow rise" style="--i:0">Homebrew for the Wii U</span>
+      <a class="news rise" id="new-year" style="--i:0" href="https://github.com/Roastedd/CoffeeFlix/releases/tag/v2.6.2"><i aria-hidden="true" style="font-style:normal">🎉</i><div><b>Happy New Year!</b> <span>CoffeeFlix 2.6.2 is out: YouTube, freeze and controller fixes.</span></div></a>
+      <div><span class="eyebrow rise" style="--i:0">Homebrew for the Wii U</span></div>
       <h1 class="rise" style="--i:1">Everything you watch and listen to, <span class="grad shimmer">on your Wii U.</span></h1>
       <p class="lede rise" style="--i:2">CoffeeFlix brings YouTube, Jellyfin, Twitch, internet radio, podcasts and your own videos, music, photos and books together in one fast app made for the TV and the GamePad. No accounts, no ads, nothing to set up.</p>
       <div class="cta rise" style="--i:3">
@@ -318,10 +325,10 @@ footer a { color: var(--text-2); }
           <h2 id="roadmap-title">CoffeeFlix, one step at a time.</h2>
           <p class="sub">Here’s what I’m working on, what I’m testing, and what’s coming next for Wii U.</p>
         </div>
-        <a class="btn" href="https://ko-fi.com/s/7bc0e76007">Get the supporter preview <span aria-hidden="true">↗</span></a>
+        <a class="btn" href="https://ko-fi.com/ubecatstudio">Get the supporter preview <span aria-hidden="true">↗</span></a>
       </div>
       <!-- BEGIN ROADMAP -->
-      <p class="roadmap-updated">Roadmap reviewed <time datetime="2026-12-04">December 4, 2026</time></p>
+      <p class="roadmap-updated">Roadmap reviewed <time datetime="2027-01-01">January 1, 2027</time></p>
       <div class="roadmap-grid">
         <div class="roadmap-column" data-stage="planned">
           <div class="roadmap-column-head">
@@ -381,7 +388,7 @@ footer a { color: var(--text-2); }
         </div>
       </div>
       <!-- END ROADMAP -->
-      <p class="roadmap-policy">I’m keeping public updates small and giving each one time for testing. Supporter previews are on Ko-fi now. Important fixes won’t wait.</p>
+      <p class="roadmap-policy">I’m keeping public updates small and giving each one time for testing. Monthly supporters on Ko-fi get previews first, from Settings. Important fixes won’t wait.</p>
     </div>
   </section>
 
@@ -477,7 +484,11 @@ footer a { color: var(--text-2); }
       </details>
       <details>
         <summary>How do I update?</summary>
-        <p>Download the latest zip and extract it over the old one. Your settings and subscriptions are kept.</p>
+        <p>On Aroma, open <em>Settings → Updates and about</em> in CoffeeFlix and choose <em>Check for updates</em>; the update installs when you close the app. Or download the latest zip and extract it over the old one, which is also how you update on Tiramisu. Your settings and subscriptions are kept.</p>
+      </details>
+      <details>
+        <summary>A video keeps buffering, or something froze. What can I do?</summary>
+        <p>Update first: 2.6.2 has fixes for YouTube videos that stopped after about a minute, and for several freezes. If a video still buffers, pick a lower quality in the player. If it happens again, choose <em>Settings → Updates and about → Send logs</em> and paste the link it gives you in an <a href="https://github.com/Roastedd/CoffeeFlix/issues">issue on GitHub</a>, with what you were doing. After a freeze, start CoffeeFlix again and send the logs before doing anything else.</p>
       </details>
       <details>
         <summary>Is the source code available?</summary>
@@ -500,6 +511,8 @@ footer a { color: var(--text-2); }
 </footer>
 
 <script>
+// The New Year greeting is for January 2027 only.
+{ const d = new Date(); if (d.getFullYear() > 2027 || (d.getFullYear() === 2027 && d.getMonth() > 0)) document.getElementById("new-year").hidden = true; }
 // Show the latest release's version and date.
 (async () => {
   try {
