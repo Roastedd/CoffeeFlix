@@ -1,39 +1,5 @@
 {
   "schema": 1,
   "automatic": true,
-  "candidate": {
-    "tag": "v2.6.2",
-    "manifest_sha256": "4aad0bb49d1f7e05d730b082467cde8929fdfda7c5b9d69f7e494347d0c5ff92",
-    "tested_by": "Roastedd (maintainer) asked for this release on 2027-01-01; these exact files were not installed or run on a console",
-    "tested_at": "2027-01-02T06:28:07+00:00",
-    "devices": "No console for these files. The same source (pull request #130's CI build, not these files) was started once in the Cemu emulator on 2027-01-01: it reached its first page and saved its settings. Tiramisu: no device.",
-    "notes": "Bug-fix release from public 2.6.1 (pull request #130): YouTube visitor ids whose files stop after the first minute are swapped (#124, #108); lost connections are made again; waits at closing have limits (#127); the second keyboard after adding a radio station (#121); no endless waits on the main thread (#122, #96); short button presses; the disc page says music CDs can't be played (#123). Two small changes the maintainer asked for: four download connections instead of three, and a Happy New Year greeting on Home from January 1st to the 7th. The desktop test suites pass (video-targets was not built: it needs the FFmpeg source tree) and CI built the Wii U app. The fixes for freezes come from reading logs and are not shown to work on a console. Every console check is waived in writing below, on the maintainer's instruction to publish.",
-    "blockers": [],
-    "checks": {
-      "install_aroma": {
-        "waived": "These exact files were not installed on a console"
-      },
-      "install_tiramisu": {
-        "waived": "No Tiramisu device to test on; the release notes say it is untested"
-      },
-      "playback": {
-        "waived": "Desktop tests only; not played on a console with these files. The same YouTube and network fixes are in the maintainer's private builds"
-      },
-      "navigation": {
-        "waived": "Desktop tests only, including the button and keyboard fixes; not tried with real controllers on these files"
-      },
-      "settings_persistence": {
-        "waived": "Not repeated on a console; no change to how settings are stored"
-      },
-      "update_install": {
-        "waived": "Desktop updater tests pass; not updated on a console with these files"
-      },
-      "public_source_review": {
-        "waived": "The maintainer's assistant reviewed the changes while making them (pull request #130); no manual review by the maintainer"
-      },
-      "preview_feedback": {
-        "waived": "No preview period for this version; the reporters have not tried it. The release notes ask for logs"
-      }
-    }
-  }
+  "candidate": null
 }
