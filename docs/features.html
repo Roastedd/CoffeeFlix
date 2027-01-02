@@ -75,16 +75,16 @@
         <div class="update-head">
           <div>
             <span class="eyebrow">Just shipped</span>
-            <h2 id="update-title">CoffeeFlix 2.6.1 is out</h2>
+            <h2 id="update-title">CoffeeFlix 2.6.2 is out</h2>
           </div>
-          <a class="btn small" href="https://github.com/Roastedd/CoffeeFlix/releases/tag/v2.6.1" target="_blank" rel="noopener">Release notes <span aria-hidden="true">↗</span></a>
+          <a class="btn small" href="https://github.com/Roastedd/CoffeeFlix/releases/tag/v2.6.2" target="_blank" rel="noopener">Release notes <span aria-hidden="true">↗</span></a>
         </div>
         <ul class="update-list">
-          <li>A small update with bug fixes only.</li>
-          <li>Subtitles: a subtitle track that the file marks as the default now comes on by itself when you open the video, as long as you did not pick subtitles (or &quot;off&quot;) for it before and Settings &gt; &quot;Subtitles on by default&quot; is on.</li>
-          <li>Wiimote pointer: the cursor ignores the small wobble of the sensor bar reading and holds still while A or B is pressed, so a click does not land on the next row.</li>
-          <li>YouTube: when YouTube refuses a video&#x27;s download half way (&quot;Access denied&quot;), the app now asks for a new address on the first retry instead of trying the refused one again. I could not make YouTube refuse the download here, so if a video still stops, please tell me (Settings &gt; Send logs helps).</li>
-          <li>Building: the desktop build now links on Linux. This changes nothing on the Wii U.</li>
+          <li>YouTube: a fix for videos that stopped after about a minute, then looped or ended with an error.</li>
+          <li>Smoother downloads: videos now come in over four connections at a time instead of three.</li>
+          <li>Lost Wi-Fi: CoffeeFlix connects again by itself and the video waits for it, instead of freezing.</li>
+          <li>Freezes and crashes: fixes for the causes I found in your logs, such as the app waiting forever on the SD card, the network or the graphics chip, and the grey screen after adding your own radio station.</li>
+          <li>Closing the app: it no longer waits forever for something that has stuck, which could leave the Wii U on its loading screen.</li>
         </ul>
         <p class="update-note">Thanks for voting, and keep the ideas coming.</p>
       </section>
