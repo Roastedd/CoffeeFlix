@@ -304,7 +304,7 @@ struct Session {
     double duration = 0;
     bool seekable = true;
     bool live = false;
-    bool has_video = false, has_audio = false;
+    std::atomic<bool> has_video{false}, has_audio{false};  // set by the opener while the main thread looks
     int vw = 0, vh = 0;
     Orientation orient;  // rotation and pixel shape of the video, set with vw/vh
     float fps = 0;
@@ -362,8 +362,10 @@ struct Session {
     // Connection lost (Input::lost): when it was first noticed, the next try, tries so far, and the last.
     double net_lost_since = 0, net_retry_at = 0, net_last_retry = 0;
     int net_retries = 0, early_ends = 0;
+    double offline_since = 0;  // the console itself has no network (platform::network_lost)
     double buffering_since = 0;
     double last_progress_report = 0;
+    double live_played = 0;                       // seconds a live stream has played since it was opened (live_restart_allowed)
     double stats_played = 0, stats_last = 0;  // seconds played since the activity page was told, and the last step
     std::vector<char> skipped;  // per src.skip_segments: already jumped over
     std::string skip_notice;
@@ -501,6 +503,9 @@ const char* const STEP_TIMEOUTS[] = {N_("Timed out while finding the stream"),
                                      N_("Timed out while setting up decoding")};
 
 int interrupt_cb(void* opaque) { return ((std::atomic<bool>*)opaque)->load() ? 1 : 0; }
+// For what FFmpeg reads over the network itself: ended too when the console's connection is gone. FFmpeg would connect again on its own, and
+// sit in a name lookup that nothing can end. The read fails (Input::lost) and update() asks again once the network is back.
+int interrupt_network_cb(void* opaque) { return interrupt_cb(opaque) || platform::network_lost() ? 1 : 0; }
 
 std::string av_err(int e) {
     char buf[128];
@@ -576,11 +581,10 @@ void clear_image_cues(Session& s) {
 }
 
 // Frees custom I/O (smb://, chunked http, DVD title files) that avformat_close_input() leaves.
+// Each says whether the context was one of its own. The first to say so has freed it: asking the others too read it after that (and could have
+// freed the next video's, had its context been given the same address meanwhile).
 void free_custom_io(AVIOContext* pb) {
-    smb_io_free(pb);
-    http_io_free(pb);
-    vob_io_free(pb);
-    dvd_io_free(pb);
+    (void)(smb_io_free(pb) || http_io_free(pb) || vob_io_free(pb) || dvd_io_free(pb));
 }
 
 void close_input(AVFormatContext** fmt) {
@@ -601,6 +605,7 @@ AVFormatContext* open_input(Session& s, const std::string& url, Input& in) {
     fmt->interrupt_callback.opaque = &s.abort;
     const bool network = util::starts_with(url, "http://") || util::starts_with(url, "https://");
     const bool rtmp = util::starts_with(url, "rtmp://") || util::starts_with(url, "rtmps://");  // playlist streams
+    if (network || rtmp) fmt->interrupt_callback.callback = interrupt_network_cb;
     in.network = network;
     in.remote = network || rtmp || smb::is_url(url);
     if (smb::is_url(url)) {  // FFmpeg has no SMB protocol: custom I/O
@@ -1909,6 +1914,7 @@ void open_session(std::shared_ptr<Session> sp) {
             return;
         }
         resolved.resolve = nullptr;
+        resolved.link_refused = false;
         {
             std::lock_guard<std::mutex> lk(s.meta_m);
             s.src = std::move(resolved);
@@ -2578,6 +2584,8 @@ bool link_refused(const Session& s) {
     return false;
 }
 
+constexpr double OFFLINE_LIMIT = 15 * 60;  // a video waits this long for the console's network to come back
+
 bool buffering_watchdog(Session& s, double t) {
     // All of these only grow, so their sum changes whenever one does.
     int64_t mark = (int64_t)s.packets_read + s.video_out + downloaded(s);
@@ -2904,7 +2912,7 @@ bool resolve_again_allowed(const Session& s) {
 bool live_restart_allowed(const Session& s) {
     const size_t key = video_key(s.original);
     const double t = now();
-    if (key != g_live_restart_key || t - g_live_restart_at > 180) {
+    if (key != g_live_restart_key || t - g_live_restart_at > 180 || s.live_played > 10) {
         g_live_restart_key = key;
         g_live_restarts = 0;
     }
@@ -2960,13 +2968,12 @@ bool wait_closed(int milliseconds) {
     return g_closers == 0;
 }
 
-void shutdown() {
+bool shutdown(int wait_ms) {
     close();
-    if (!wait_closed(3000)) {
-        log_message(LOG_WARNING, "Player", "A closing session is still busy; retaining the runtime until cleanup completes");
-        // Native DNS/TLS/close can ignore cancellation. The app arms its process
-        // exit watchdog before this call; never dismantle shared HTTP/FFmpeg/SDL
-        // state beneath an owned closer while that watchdog is still waiting.
+    // Native DNS/TLS/close can ignore cancellation: never dismantle shared HTTP/FFmpeg/SDL state beneath a session that is still closing.
+    if (!wait_closed(wait_ms < 0 ? 3000 : wait_ms)) {
+        log_message(LOG_WARNING, "Player", "A closing session is still busy; what it uses is kept");
+        if (wait_ms >= 0) return false;
         while (!wait_closed(250)) {}
     }
     destroy_texture();
@@ -2974,6 +2981,7 @@ void shutdown() {
     g_sub_tex = nullptr;
     for (AVFrame*& f : g_bound) av_frame_free(&f);
     avformat_network_deinit();
+    return true;
 }
 
 Source Lineup::play(int i, const Show&) const { return source(i); }
@@ -3035,6 +3043,12 @@ void close() {
     // Nothing draws the video texture from here on: without it, the decoder's frames it drew from
     // can go.
     if (g_bound[0] && g_bound[0]->buf[0]) destroy_texture();
+    if (g_sub_tex) {
+        gfx::flush();  // a subtitle picture of this frame may still be waiting to be drawn
+        SDL_DestroyTexture(g_sub_tex);
+        g_sub_tex = nullptr;
+        g_sub_tex_w = g_sub_tex_h = 0;
+    }
     if (!s) return;
     if (s->state == PLAYING || s->state == PAUSED || s->state == BUFFERING) {
         report_progress(*s, true);
@@ -3641,6 +3655,7 @@ void update() {
     Session& s = *sp;
     int st = s.state;
     double t = now();
+    if (st == PLAYING && s.stats_last > 0) s.live_played += std::min(0.5, t - s.stats_last);
     if (st == PLAYING && s.stats_last > 0) s.stats_played += std::min(0.5, t - s.stats_last);  // time played, for the activity page
     s.stats_last = t;
     // A station that does not answer says so after 25 s (a video, which may be a long start on a slow link, gets 60).
@@ -3685,7 +3700,40 @@ void update() {
     // A download gave up (Input::lost): the buffered part plays on, and once it runs low playback asks
     // again from where it stands (a seek), after a pause that grows. Four tries, then it's an error, with
     // the place kept (a failed session isn't a finished one).
-    if (connection_lost(s)) {
+    //
+    // Not while the console itself has no network: the tries would all be used up in the first half minute, and the video would stand
+    // there with an error although the Wi-Fi came back a minute later. What is buffered plays on, then it waits, and it goes on by itself.
+    if (s.in[0].remote && platform::network_lost()) {
+        if (s.offline_since <= 0) {
+            s.offline_since = t;
+            log_message(LOG_WARNING, "Player", "The network is gone at %.0f s: playing what is buffered, then waiting for it", s.last_clock);
+        }
+        s.progress_at = t;  // the wait is not a stalled server's (buffering_watchdog)
+        if (t - s.offline_since > OFFLINE_LIMIT) {
+            s.abort = true;
+            set_error(s, tr("Connection lost"));
+            return;
+        }
+    } else if (s.offline_since > 0) {
+        log_message(LOG_OK, "Player", "The network is back after %.0f s", t - s.offline_since);
+        s.offline_since = 0;
+        s.net_retries = 0;
+        s.net_lost_since = 0;
+        s.progress_at = t;
+        if (s.live && st != PAUSED) {  // its connection died with the network, and there is no place to go back to
+            Source src = s.original;
+            src.audio_language = chosen_language(s);
+            auto queue = std::move(g_queue);
+            int qi = g_queue_index;
+            start_session(src, s.pref_audio);
+            g_queue = std::move(queue);
+            g_queue_index = qi;
+            return;
+        }
+    }
+    if (s.offline_since > 0) {
+        // nothing to ask for yet
+    } else if (connection_lost(s)) {
         if (st != PAUSED) {
             if (s.net_lost_since <= 0) {
                 s.net_lost_since = t;
@@ -3722,9 +3770,11 @@ void update() {
                     Source src = s.original;
                     src.audio_language = chosen_language(s);
                     src.start = std::max(src.start, s.last_clock);
+                    src.link_refused = refused;
                     auto queue = std::move(g_queue);
                     int qi = g_queue_index;
                     start_session(src, s.pref_audio);
+                    if (g_s) g_s->original.link_refused = false;  // said once: not at a later change of quality too
                     g_queue = std::move(queue);
                     g_queue_index = qi;
                     return;

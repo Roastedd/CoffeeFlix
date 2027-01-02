@@ -40,7 +40,9 @@ void sender() {
     std::string failing;  // the server it couldn't reach, so that's logged once
     std::unique_lock<std::mutex> lock(g_m);
     for (;;) {
-        g_cv.wait_for(lock, std::chrono::duration<double>(wait), [] { return g_stop || g_changed; });
+        // (Never a wait of no time at all: on the Wii U its alarm can go off before the thread sleeps, which then sleeps until
+        // somebody else wakes it, and the log stopped being sent.)
+        if (wait > 0) g_cv.wait_for(lock, std::chrono::duration<double>(wait), [] { return g_stop || g_changed; });
         g_changed = false;
         std::string server = g_server;
         bool stopping = g_stop;
@@ -119,15 +121,17 @@ void flush_now() {
     g_cv.notify_all();
 }
 
-void shutdown() {
+void shutdown(bool network_gone) {
     std::unique_lock<std::mutex> lock(g_m);
     g_stop = true;
     if (!g_thread) return;
     g_cv.notify_all();
     // The last lines are worth waiting for, but not for long.
-    if (!g_cv.wait_for(lock, std::chrono::seconds(2), [] { return g_done; })) g_cancel = true;
+    if (network_gone || !g_cv.wait_for(lock, std::chrono::seconds(2), [] { return g_done; })) g_cancel = true;
+    const bool ended = g_cv.wait_for(lock, std::chrono::milliseconds(1500), [] { return g_done; });
     lock.unlock();
-    g_thread->join();
+    if (ended) g_thread->join();
+    else g_thread->detach();  // still in the network: it keeps to its own things
 }
 
 }  // namespace dev_log

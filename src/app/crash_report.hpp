@@ -16,8 +16,10 @@ void install(const std::string& dir);
 // with "Shutting down") is repeated in this run's log, where the developer log picks it up.
 void report_last_run(const std::string& dir);
 
-// A line in the crash file, at once and without allocating or locking: for code that is running
-// because something just went wrong. Nothing if install hasn't been called.
+// A line in the crash file, at once: for code that is running because something just went wrong. Allocates nothing once
+// report_last_run has been called (the file is open from then on, empty while nothing went wrong): on the Wii U opening one
+// needs the heap, which a crash can leave locked. It waits for the card, so not from an exception handler of the system's:
+// there it froze the console. Nothing if install hasn't been called.
 void note_raw(const char* text, size_t length);
 
 }  // namespace crash_report

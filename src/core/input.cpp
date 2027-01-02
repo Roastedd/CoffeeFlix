@@ -66,8 +66,9 @@ void input_update(Input& in, const RawInput& raw, float dt) {
     g_stick_dirs = stick_to_dirs(raw.lx, raw.ly, g_stick_dirs);
     uint32_t held = raw.held | g_stick_dirs;
 
-    in.pressed = held & ~in.held;
-    in.released = in.held & ~held;
+    const uint32_t tapped = raw.tapped & ~held & ~in.held;  // down and up between two frames: a press all the same
+    in.pressed = (held & ~in.held) | tapped;
+    in.released = (in.held & ~held) | tapped;
     in.held = held;
     in.repeat = in.pressed;
 

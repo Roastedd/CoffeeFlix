@@ -5,8 +5,13 @@
 //   exit-test watchdog-stuck                arms the watchdog and hangs: the process must end by itself
 //   exit-test watchdog-clean                arms it, disarms it and ends normally
 //   exit-test crash-terminate <dir>         an exception nobody catches: writes the crash file, then aborts
+//   exit-test crash-late <dir>              the same later in a run: the file is open since the start, and empty until then
+//   exit-test log-stuck <dir>               the writer of the log never comes back from a write: closing doesn't wait for it for ever
 //   exit-test crash-report <dir>            the next start: repeats the crash file in the log
 //   exit-test http-cancel <base url>        a worker waits on a server that never answers: closing cancels it
+//   exit-test http-sequence <base url>      a worker asks twice (Home rows: Resume, then Next up): HOME/closing stops both
+//   exit-test http-background <base url>    a request that slipped past the check as HOME came (no cancel at all) ends by itself
+//   exit-test workers-bounded               a worker inside a call that can't be cancelled: closing asks again instead of waiting for ever
 //   exit-test log-long <dir>                a run that logs more than the file on the card holds
 //   exit-test <healthy|stalled|paused> <base url> <data dir>
 #include <atomic>
@@ -76,6 +81,24 @@ int main(int argc, char** argv) {
         std::cout << "FAIL the process went on after an uncaught exception" << std::endl;
         return 2;
     }
+    if (mode == "crash-late") {
+        assert(argc == 3);
+        crash_report::install(argv[2]);
+        crash_report::report_last_run(argv[2]);
+        std::cout << "started" << std::endl;
+        std::thread([] { throw std::runtime_error("late boom"); }).join();
+        return 2;
+    }
+    if (mode == "log-stuck") {  // (its standard output is a pipe nobody reads: when that is full, the writer stands still)
+        assert(argc == 3);
+        log_to_file(argv[2]);
+        for (int i = 0; i < 2000; i++) log_message(LOG_OK, "Test", "line %d %s", i, std::string(300, 'x').c_str());
+        const auto began = std::chrono::steady_clock::now();
+        log_shutdown();
+        const double took = std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count();
+        log_message(LOG_OK, "Test", "after it");  // nor does a line logged after that
+        std::_Exit(took > 2.5 && took < 5 ? 0 : 1);
+    }
     if (mode == "crash-report") {
         assert(argc == 3);
         crash_report::report_last_run(argv[2]);
@@ -126,6 +149,125 @@ int main(int argc, char** argv) {
         assert(later.ok() && later.body == "hello");
         http::shutdown();
         std::cout << "PASS closing cancels a request a worker waits on (" << ms << " ms)" << std::endl;
+        return 0;
+    }
+
+    if (mode == "http-sequence") {
+        // GitHub #80: a worker asked Jellyfin for "Resume" and then for "Next up". The close cancelled the first; the second began
+        // after the cancel and ran for its whole timeout while the console had taken the network, until the watchdog ended the app.
+        // With the app in the background the second fails at once, and the developer log still goes out.
+        assert(argc == 3);
+        const std::string url = argv[2];
+        http::init("content/cacert.pem");
+        tasks::init();
+        std::atomic<int> state{0};  // 1: first asking, 2: first cancelled, 3: the second one failed at once, 4: something else
+        std::atomic<long> second_ms{-1};
+        tasks::submit(tasks::API, [&state, &second_ms, url]() -> std::function<void()> {
+            state = 1;
+            http::Request first;
+            first.url = url + "/hang";
+            first.timeout = 60;
+            if (http::perform(first).error != "Cancelled") { state = 4; return nullptr; }
+            state = 2;
+            const auto t0 = std::chrono::steady_clock::now();
+            http::Request second;
+            second.url = url + "/hang";
+            second.timeout = 60;
+            const http::Response r = http::perform(second);
+            second_ms = (long)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+            state = r.error == "App in the background" ? 3 : 4;
+            return nullptr;
+        });
+        for (int i = 0; i < 500 && state != 1; i++) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        assert(state == 1);
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        std::thread([] {
+            std::this_thread::sleep_for(std::chrono::seconds(15));
+            std::cout << "FAIL the second request held the close up" << std::endl;
+            std::_Exit(3);
+        }).detach();
+        const auto t0 = std::chrono::steady_clock::now();
+        http::set_background(true);
+        http::cancel_running();
+        tasks::shutdown();
+        const long ms = (long)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+        std::cerr << "http-sequence: the workers ended after " << ms << " ms, the second request failed after " << second_ms << " ms" << std::endl;
+        assert(state == 3);
+        assert(ms < 3000 && second_ms < 200);
+        // The developer log is let through, and the app's requests go ahead again once it is back.
+        http::Request log;
+        log.url = url + "/hello";
+        log.timeout = 10;
+        log.background_ok = true;
+        const http::Response sent = http::perform(log);
+        assert(sent.ok() && sent.body == "hello");
+        assert(http::get(url + "/hello", {}, 10).error == "App in the background");
+        http::set_background(false);
+        const http::Response back = http::get(url + "/hello", {}, 10);
+        assert(back.ok() && back.body == "hello");
+        http::shutdown();
+        std::cout << "PASS HOME stops the next request too, and the developer log still goes out (" << ms << " ms)" << std::endl;
+        return 0;
+    }
+
+    if (mode == "workers-bounded") {
+        // GitHub #80, #127: a worker inside a call that can't be cancelled (the Wii U looking up a server's name). The main thread must
+        // get control back in time, with the worker's things untouched, and once the call ends the workers can be ended as usual.
+        tasks::init();
+        std::atomic<bool> inside{false}, let_go{false};
+        tasks::submit(tasks::API, [&]() -> std::function<void()> {
+            inside = true;
+            while (!let_go) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            return nullptr;
+        });
+        while (!inside) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        const auto t0 = std::chrono::steady_clock::now();
+        const auto since = [&] {
+            return (long)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+        };
+        if (tasks::shutdown(300)) { std::cout << "FAIL said the workers had ended" << std::endl; return 2; }
+        const long first = since();
+        if (first < 250 || first > 1500) { std::cout << "FAIL waited " << first << " ms" << std::endl; return 2; }
+        if (tasks::shutdown(100)) { std::cout << "FAIL the second time too" << std::endl; return 2; }
+        let_go = true;  // what cutting the network does on the console
+        if (!tasks::shutdown(2000) || !tasks::shutdown(0)) { std::cout << "FAIL they did not end once let go" << std::endl; return 2; }
+        std::cout << "PASS a stuck worker does not hold the closing up (" << first << " ms)" << std::endl;
+        return 0;
+    }
+
+    if (mode == "http-background") {
+        // The window left in the first fix: a request that passed the "in the background?" check just before set_background(true) and
+        // began after cancel_running() has nothing cancelling it. Here there is no cancel at all: the request's own progress check
+        // must end it within a second or two, not at its 60 s timeout.
+        assert(argc == 3);
+        const std::string url = argv[2];
+        http::init("content/cacert.pem");
+        std::atomic<bool> done{false};
+        std::string error;
+        std::thread asker([&] {
+            http::Request r;
+            r.url = url + "/hang";
+            r.timeout = 60;
+            error = http::perform(r).error;
+            done = true;
+        });
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        assert(!done);
+        std::thread([] {
+            std::this_thread::sleep_for(std::chrono::seconds(15));
+            std::cout << "FAIL the request ran on in the background" << std::endl;
+            std::_Exit(3);
+        }).detach();
+        const auto t0 = std::chrono::steady_clock::now();
+        http::set_background(true);
+        asker.join();
+        const long ms = (long)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+        std::cerr << "http-background: ended after " << ms << " ms with \"" << error << "\"" << std::endl;
+        assert(ms < 3500);
+        assert(!error.empty());
+        http::set_background(false);
+        http::shutdown();
+        std::cout << "PASS a request running as the app leaves the front ends by itself (" << ms << " ms)" << std::endl;
         return 0;
     }
 

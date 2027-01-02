@@ -15,6 +15,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <set>
+#include <system_error>
 #include <thread>
 
 #include "core/http.hpp"
@@ -31,6 +32,7 @@
 #include "services/locale_bias.hpp"
 #include "services/title_tidy.hpp"
 #include "services/yt_account.hpp"
+#include "services/yt_feeds.hpp"
 #include "services/yt_recs.hpp"
 #include "core/gate.hpp"
 
@@ -96,6 +98,35 @@ void remember_visitor(json_t* root) {
     }
 }
 
+// The visitor id videos are started with, apart from the one the pages use. YouTube tries things out on some visitors, the same
+// ones each time: since December 2026 about one in five gets files that end after the first minute (every request past it is
+// answered 403; the addresses carry experiment 52227522). Whoever had such an id kept it, and every video stopped there. This one
+// is replaced when it turns out to be one of those; the pages' answers, which bring their own id along, can't put the old one back.
+std::string g_player_visitor;
+bool g_player_visitor_read = false;
+constexpr const char* CUT_SHORT_EXPERIMENT = "52227522";
+
+std::string player_visitor() {
+    {
+        std::lock_guard<std::mutex> lk(g_visitor_m);
+        if (!g_player_visitor_read) {
+            g_player_visitor_read = true;
+            g_player_visitor = store::get_str("yt_player_visitor", "");
+            if (g_player_visitor.empty()) g_player_visitor = store::get_str("yt_visitor", "");  // the pages' to begin with: it saves asking for one
+        }
+        return g_player_visitor;
+    }
+}
+
+void set_player_visitor(const std::string& v) {
+    std::lock_guard<std::mutex> lk(g_visitor_m);
+    g_player_visitor_read = true;
+    g_player_visitor = v;
+    store::set_str("yt_player_visitor", v);
+}
+
+std::string visitor_for(const Client& c);
+
 json_t* context(const Client& c) {
     json_t* client = json_object();
     json_object_set_new(client, "clientName", json_string(c.name));
@@ -109,12 +140,14 @@ json_t* context(const Client& c) {
     if (c.android_sdk) json_object_set_new(client, "androidSdkVersion", json_integer(c.android_sdk));
     // The app clients repeat their user agent in the context, like the real apps.
     if (&c != &WEB) json_object_set_new(client, "userAgent", json_string(c.user_agent));
-    std::string vd = visitor();
+    std::string vd = visitor_for(c);
     if (!vd.empty()) json_object_set_new(client, "visitorData", json_string(vd.c_str()));
     json_t* ctx = json_object();
     json_object_set_new(ctx, "client", client);
     return ctx;
 }
+
+std::string visitor_for(const Client& c) { return &c == &VISIONOS ? player_visitor() : visitor(); }
 
 // `token`: an access token of the signed-in account (services/yt_account).
 // `fields` (an X-Goog-FieldMask) trims the answer to what's needed: a whole player response
@@ -129,7 +162,7 @@ core::Gate& api_gate() {
 }
 
 json::Doc call(const char* endpoint, const Client& c, json_t* body, std::string& error, const std::string& token = "",
-               long* status = nullptr, const char* fields = nullptr) {
+               long* status = nullptr, const char* fields = nullptr, const Alive& alive = {}) {
     json_object_set_new(body, "context", context(c));
     std::string payload = json::dump(body);
     json_decref(body);
@@ -139,7 +172,7 @@ json::Doc call(const char* endpoint, const Client& c, json_t* body, std::string&
         {"X-YouTube-Client-Version", c.version},
         {"Origin", "https://www.youtube.com"},
     };
-    std::string vd = visitor();
+    std::string vd = visitor_for(c);
     if (!vd.empty()) headers.emplace_back("X-Goog-Visitor-Id", vd);
     if (!token.empty()) headers.emplace_back("Authorization", "Bearer " + token);
     if (fields) headers.emplace_back("X-Goog-FieldMask", fields);
@@ -152,7 +185,18 @@ json::Doc call(const char* endpoint, const Client& c, json_t* body, std::string&
         if (waited > 4.0) log_message(LOG_WARNING, "YouTube", "%s waited %.1f s for its turn (%d on the way, %d behind it)", endpoint, waited,
                                       api_gate().running(), api_gate().waiting());
     }
-    http::Response r = http::post_json(api_base() + endpoint + "?prettyPrint=false", payload, headers, 20);
+    if (gone(alive)) {  // the page was left while this waited for its turn
+        error = "Cancelled";
+        return json::Doc();
+    }
+    http::Request req;
+    req.method = "POST";
+    req.url = api_base() + endpoint + "?prettyPrint=false";
+    req.body = std::move(payload);
+    req.headers = std::move(headers);
+    req.headers.emplace_back("Content-Type", "application/json");
+    if (alive) req.keep_going = [alive](double) { return alive->load(); };
+    http::Response r = http::perform(req);
     turn.reset();  // the parsing below is on this thread, but the network is free for the next
     if (status) *status = r.status;
     if (!r.ok()) {
@@ -166,7 +210,8 @@ json::Doc call(const char* endpoint, const Client& c, json_t* body, std::string&
         log_message(took > 1.0 ? LOG_WARNING : LOG_DEBUG, "YouTube", "%s: %zu KB of JSON parsed in %.2f s", endpoint,
                     r.body.size() / 1024, took);
     if (!doc) error = tr("Unexpected response from YouTube");
-    else remember_visitor(doc.get());
+    else if (&c != &VISIONOS) remember_visitor(doc.get());
+    else if (vd.empty()) set_player_visitor(json::str(doc.get(), {"responseContext", "visitorData"}));
     return doc;
 }
 
@@ -400,7 +445,8 @@ Results fail(const std::string& error) {
     return r;
 }
 
-json::Doc browse(const std::string& browse_id, const char* params, const std::string& continuation, std::string& err) {
+json::Doc browse(const std::string& browse_id, const char* params, const std::string& continuation, std::string& err,
+                 const Alive& alive = {}) {
     json_t* body = json_object();
     if (!continuation.empty()) {
         json_object_set_new(body, "continuation", json_string(continuation.c_str()));
@@ -408,7 +454,7 @@ json::Doc browse(const std::string& browse_id, const char* params, const std::st
         json_object_set_new(body, "browseId", json_string(browse_id.c_str()));
         if (params) json_object_set_new(body, "params", json_string(params));
     }
-    return call("browse", WEB, body, err);
+    return call("browse", WEB, body, err, "", nullptr, nullptr, alive);
 }
 
 // A request as the signed-in account. Its token works with the VR client, not WEB; its pages
@@ -681,8 +727,9 @@ Details details_of(json_t* root) {
 }
 
 // `token`: as the signed-in account (services/yt_account), for what guests don't get to see.
+// `cut_short`: when given, files that would stop after a minute (see player_visitor) are not taken: it is set, and false returned.
 bool try_client(const Client& c, const std::string& id, int quality, player::Source& src, std::string& error,
-                const std::string& token = "") {
+                const std::string& token = "", bool* cut_short = nullptr) {
     const int max_height = player::quality_height(quality);
     json_t* body = json_object();
     json_object_set_new(body, "videoId", json_string(id.c_str()));
@@ -745,6 +792,15 @@ bool try_client(const Client& c, const std::string& id, int quality, player::Sou
     }
 
     std::vector<Format> adaptive = formats(json_object_get(sd, "adaptiveFormats"));
+    if (cut_short) {
+        for (const Format& f : adaptive) {
+            const size_t at = f.url.find("fexp=");
+            if (at == std::string::npos || f.url.substr(at, f.url.find('&', at) - at).find(CUT_SHORT_EXPERIMENT) == std::string::npos) continue;
+            *cut_short = true;
+            error = "the files would stop after a minute";  // for the log only
+            return false;
+        }
+    }
     const Format* best_a = pick_audio(adaptive, src);
     const int audio_rate = best_a ? best_a->average_bitrate : 0;
     const int budget = !auto_q ? 0 : src.bitrate_cap > 0 ? src.bitrate_cap : player::auto_cap();
@@ -882,6 +938,10 @@ const std::string& search_fields() {
 }
 
 Results search(const std::string& query, const std::string& params, const std::string& continuation) {
+    return search(query, params, continuation, Alive());
+}
+
+Results search(const std::string& query, const std::string& params, const std::string& continuation, const Alive& alive) {
     if (store::kids_profile()) return fail(tr("Not in a kids profile"));
     auto run = [&](bool mask, long& status) {
         json_t* body = json_object();
@@ -892,7 +952,7 @@ Results search(const std::string& query, const std::string& params, const std::s
             if (!params.empty()) json_object_set_new(body, "params", json_string(util::url_decode(params).c_str()));
         }
         std::string err;
-        json::Doc doc = call("search", WEB, body, err, "", &status, mask ? search_fields().c_str() : nullptr);
+        json::Doc doc = call("search", WEB, body, err, "", &status, mask ? search_fields().c_str() : nullptr, alive);
         if (!doc) {
             Results res;
             res.error = err;
@@ -906,7 +966,7 @@ Results search(const std::string& query, const std::string& params, const std::s
     long status = 0;
     if (!masked) return run(false, status);
     Results res = run(true, status);
-    if (status != 400 && (!res.ok || !res.items.empty())) return res;
+    if (gone(alive) || (status != 400 && (!res.ok || !res.items.empty()))) return res;
     long whole_status = 0;
     Results whole = run(false, whole_status);
     if (status == 400 || !whole.items.empty()) {
@@ -917,110 +977,188 @@ Results search(const std::string& query, const std::string& params, const std::s
     return whole;
 }
 
-Results trending() {
+namespace {
+
+// YouTube retired the Trending page (FEtrending now answers 400). Searching for "trending"
+// mostly finds spam tagged #trending, so mix the most-viewed videos of the week from a few
+// broad topics instead.
+const char* const POPULAR_QUERIES[] = {"music video", "gaming", "news today", "official trailer", "comedy", "sports highlights"};
+constexpr size_t POPULAR_N = sizeof(POPULAR_QUERIES) / sizeof(POPULAR_QUERIES[0]);
+
+// The six searches of one popular shelf, on their way. They belong to nobody in particular: whoever wants the shelf meanwhile
+// joins them, and takes what there is when enough has come.
+struct PopularRun {
+    std::string region;
+    double began = util::now_seconds();
+    Alive alive = std::make_shared<std::atomic<bool>>(true);  // false: nobody waits for it any more
+    int callers = 0;      // under Popular::m
+    bool served = false;  // the same: someone left with an answer, so the rest is still wanted for the kept copy
+    std::mutex m;
+    std::condition_variable cv;
+    std::vector<Results> got = std::vector<Results>(POPULAR_N);
+    std::vector<bool> done = std::vector<bool>(POPULAR_N, false);
+    size_t count = 0;
+};
+
+// The kept shelf. The searches' own threads hold on to it: they may finish while the app closes. Its mutex is never held
+// during a request, nor with a run's.
+struct Popular {
+    std::mutex m;
+    std::shared_ptr<PopularRun> run;
+    Results cached, failure;
+    std::string region, failure_region;
+    double at = -1e9, failed_at = -1e9;
+};
+
+Results make_popular(const std::vector<Results>& got, const std::vector<bool>& done) {
+    Results out;
+    std::vector<const Results*> have;
+    for (size_t i = 0; i < got.size(); i++) {
+        if (!done[i]) continue;
+        have.push_back(&got[i]);
+        if (!got[i].ok && out.error.empty()) out.error = got[i].error;
+    }
+    std::set<std::string> seen;
+    for (size_t k = 0; k < 8; k++)
+        for (const Results* r : have)
+            if (k < r->items.size() && seen.insert(r->items[k].id).second) out.items.push_back(r->items[k]);
+    locale_bias::filter(out.items, 16);  // the world's most viewed is mostly made for someone else
+    if (have.empty()) out.error = tr("YouTube request failed");  // not one answer in all that time
+    out.ok = !out.items.empty() || out.error.empty();
+    return out;
+}
+
+// One search is in. After the last the shelf is complete: kept for the next one who asks, or the reason there is none.
+void popular_came(const std::shared_ptr<Popular>& popular, const std::shared_ptr<PopularRun>& run, size_t i, Results r) {
+    Results complete;
+    bool last = false;
+    {
+        std::lock_guard<std::mutex> lk(run->m);
+        run->got[i] = std::move(r);
+        run->done[i] = true;
+        last = ++run->count == POPULAR_N;
+        if (last) complete = make_popular(run->got, run->done);
+    }
+    run->cv.notify_all();
+    if (!last) return;
+    std::lock_guard<std::mutex> lk(popular->m);
+    if (popular->run != run) return;  // given up, or for a region that was changed since
+    popular->run.reset();
+    const double now = util::now_seconds();
+    if (!complete.items.empty()) {
+        popular->cached = std::move(complete);
+        popular->region = run->region;
+        popular->at = now;
+    } else if (remember_failure(complete.error, now - run->began)) {
+        popular->failure = std::move(complete);
+        popular->failure_region = run->region;
+        popular->failed_at = now;
+    }
+}
+
+}  // namespace
+
+bool remember_failure(const std::string& error, double took) {
+    return took >= 3 && !http::offline() && !http::paused() && error != "Cancelled" && error != "App in the background" &&
+           error != "Network paused";
+}
+
+Results trending() { return trending(Alive()); }
+
+Results trending(const Alive& alive) {
     if (store::kids_profile()) return fail(tr("Not in a kids profile"));
     // Six searches: the YouTube page, Home and For you all want this at the start, so it is
-    // fetched once (the others wait) and kept for 10 minutes per region.
-    static std::mutex m;
-    static Results cached;
-    static std::string cached_region;
-    static double cached_at = -1e9;
-    std::lock_guard<std::mutex> lk(m);
-    std::string region = store::get_str("yt_region", "US");
-    if (region == cached_region && util::now_seconds() - cached_at < 10 * 60 && !cached.items.empty()) return cached;
-
-    // YouTube retired the Trending page (FEtrending now answers 400). Searching for "trending"
-    // mostly finds spam tagged #trending, so mix the most-viewed videos of the week from a few
-    // broad topics instead.
-    static const char* const QUERIES[] = {"music video", "gaming", "news today", "official trailer", "comedy",
-                                          "sports highlights"};
-    constexpr size_t N = sizeof(QUERIES) / sizeof(QUERIES[0]);
+    // fetched once (the others join in) and kept for 10 minutes per region.
+    static const auto popular = std::make_shared<Popular>();
+    const std::string region = store::get_str("yt_region", "US");
+    std::shared_ptr<PopularRun> run;
+    bool start = false;
+    {
+        std::lock_guard<std::mutex> lk(popular->m);
+        const double now = util::now_seconds();
+        if (region == popular->region && now - popular->at < 10 * 60 && !popular->cached.items.empty()) return popular->cached;
+        // (Searches that are out for longer than any request may take are stuck, in a name lookup say: not joined.)
+        if (popular->run && popular->run->region == region && now - popular->run->began < 90) {
+            run = popular->run;
+        } else {
+            if (region == popular->failure_region && now - popular->failed_at < FAILURE_KEPT) return popular->failure;
+            run = popular->run = std::make_shared<PopularRun>();
+            run->region = region;
+            start = true;
+        }
+        run->callers++;
+    }
     // The six searches run side by side (the gate lets three through at a time) and the shelf is made from what has come once
     // enough has: a slow one (a search can take 40 s on a bad link) no longer holds the whole page up. The rest still finish,
     // and make the kept copy complete for the next time.
-    struct Shared {
-        std::mutex m;
-        std::condition_variable cv;
-        std::vector<Results> got = std::vector<Results>(N);
-        std::vector<bool> done = std::vector<bool>(N, false);
-        size_t count = 0;
-        bool returned = false;  // the caller left with what there was
-    };
-    auto shared = std::make_shared<Shared>();
-    auto make = [](const std::vector<Results>& got, const std::vector<bool>& done) {
-        Results out;
-        std::vector<const Results*> have;
-        for (size_t i = 0; i < got.size(); i++) {
-            if (!done[i]) continue;
-            have.push_back(&got[i]);
-            if (!got[i].ok && out.error.empty()) out.error = got[i].error;
-        }
-        std::set<std::string> seen;
-        for (size_t k = 0; k < 8; k++)
-            for (const Results* r : have)
-                if (k < r->items.size() && seen.insert(r->items[k].id).second) out.items.push_back(r->items[k]);
-        locale_bias::filter(out.items, 16);  // the world's most viewed is mostly made for someone else
-        out.ok = !out.items.empty() || out.error.empty();
-        return out;
-    };
-    for (size_t i = 0; i < N; i++)
-        std::thread([shared, i, make] {
-            Results r = search(QUERIES[i], PARAMS_POPULAR_WEEK);
-            Results complete;
-            bool finish_late = false;
-            {
-                std::lock_guard<std::mutex> lk(shared->m);
-                shared->got[i] = std::move(r);
-                shared->done[i] = true;
-                shared->count++;
-                if (shared->count == N && shared->returned) {
-                    complete = make(shared->got, shared->done);
-                    finish_late = true;
+    for (size_t i = 0; start && i < POPULAR_N; i++) {
+        try {
+            std::thread([popular = popular, run, i] {
+                Results r;
+                try {
+                    r = search(POPULAR_QUERIES[i], PARAMS_POPULAR_WEEK, "", run->alive);
+                } catch (const std::exception& e) {  // no memory for the answer: here it would end the app
+                    log_message(LOG_ERROR, "YouTube", "A popular search failed: %s", e.what());
+                    r = fail(tr("YouTube request failed"));
                 }
-            }
-            shared->cv.notify_all();
-            if (finish_late && !complete.items.empty()) {  // after the caller went: the complete shelf is kept for the next one
-                std::lock_guard<std::mutex> lk(m);
-                cached = std::move(complete);
-                cached_region = store::get_str("yt_region", "US");
-                cached_at = util::now_seconds();
-            }
-        }).detach();
+                popular_came(popular, run, i, std::move(r));
+            }).detach();
+        } catch (const std::system_error& e) {  // no thread to be had: the shelf is made without this one
+            log_message(LOG_ERROR, "YouTube", "No thread for a popular search: %s", e.what());
+            popular_came(popular, run, i, fail(tr("YouTube request failed")));
+        }
+    }
     Results out;
     {
-        const double began = util::now_seconds();
-        std::unique_lock<std::mutex> lk(shared->m);
-        for (;;) {
-            const double took = util::now_seconds() - began;
-            if (shared->count == N) break;
-            if (shared->count >= 3 && took >= 3.0) break;    // half of it, and patient enough
-            if (shared->count >= 1 && took >= 15.0) break;   // something, after a long wait
-            if (took >= 45.0) break;                         // nothing: the answer is the error
-            shared->cv.wait_for(lk, std::chrono::milliseconds(250));
+        std::unique_lock<std::mutex> lk(run->m);
+        while (!gone(alive)) {
+            const double took = util::now_seconds() - run->began;
+            if (run->count == POPULAR_N) break;
+            if (run->count >= 3 && took >= 3.0) break;    // half of it, and patient enough
+            if (run->count >= 1 && took >= 15.0) break;   // something, after a long wait
+            if (took >= 45.0) break;                      // nothing: the answer is the error
+            run->cv.wait_for(lk, std::chrono::milliseconds(250));
         }
-        shared->returned = true;
-        out = make(shared->got, shared->done);
-        if (shared->count < N)
-            log_message(LOG_OK, "YouTube", "The popular shelf is made from %zu of %zu searches (the others are still on the way)", shared->count, N);
+        if (!gone(alive)) {
+            out = make_popular(run->got, run->done);
+            if (run->count < POPULAR_N)
+                log_message(LOG_OK, "YouTube", "The popular shelf is made from %zu of %zu searches (the others are still on the way)", run->count, POPULAR_N);
+        }
     }
-    if (!out.items.empty() && shared->count == N) {
-        cached = out;
-        cached_region = region;
-        cached_at = util::now_seconds();
+    std::lock_guard<std::mutex> lk(popular->m);
+    run->callers--;
+    if (!gone(alive)) {
+        run->served = true;
+        return out;
     }
-    return out;
+    if (run->callers == 0 && !run->served) {  // the only page that wanted it was left: the network is free for the next
+        run->alive->store(false);
+        if (popular->run == run) popular->run.reset();
+    }
+    return fail("Cancelled");
 }
+
+static Results tab_page(const std::string& channel_id, Tab tab, const std::string& continuation, Channel* header, const Alive& alive);
 
 Results channel_videos(const std::string& channel_id, const std::string& continuation) {
     Channel header;  // for the channel's name, which the videos themselves no longer carry
     return channel_tab(channel_id, Tab::VIDEOS, continuation, continuation.empty() ? &header : nullptr);
 }
 
+Results channel_videos(const std::string& channel_id, const Alive& alive) {
+    Channel header;
+    return tab_page(channel_id, Tab::VIDEOS, "", &header, alive);
+}
+
 Results channel_tab(const std::string& channel_id, Tab tab, const std::string& continuation, Channel* header) {
+    return tab_page(channel_id, tab, continuation, header, Alive());
+}
+
+static Results tab_page(const std::string& channel_id, Tab tab, const std::string& continuation, Channel* header, const Alive& alive) {
     if (store::kids_profile() && !kids::allowed(channel_id)) return fail(tr("Not in a kids profile"));
     const char* params = tab == Tab::SHORTS ? TAB_SHORTS : tab == Tab::LIVE ? TAB_LIVE : TAB_VIDEOS;
     std::string err;
-    json::Doc doc = browse(channel_id, params, continuation, err);
+    json::Doc doc = browse(channel_id, params, continuation, err, alive);
     if (!doc) return fail(err);
     if (header && continuation.empty()) {
         parse_channel_header(doc.get(), *header);
@@ -1508,7 +1646,9 @@ std::vector<std::string> autocomplete(const std::string& query) {
     return out;
 }
 
-Results related(const std::string& video_id) {
+Results related(const std::string& video_id) { return related(video_id, Alive()); }
+
+Results related(const std::string& video_id, const Alive& alive) {
     if (store::kids_profile()) return fail(tr("Not in a kids profile"));
     // Asked for by the autoplay, by the Up next list on the TV and by the one on the GamePad (and by the recommendations): one
     // answer, kept for ten minutes, instead of a request and a 300 KB answer to parse each.
@@ -1522,7 +1662,7 @@ Results related(const std::string& video_id) {
     std::string err;
     json_t* body = json_object();
     json_object_set_new(body, "videoId", json_string(video_id.c_str()));
-    json::Doc doc = call("next", WEB, body, err);
+    json::Doc doc = call("next", WEB, body, err, "", nullptr, nullptr, alive);
     if (!doc) {
         Results r;
         r.error = err;
@@ -1712,13 +1852,26 @@ bool resolve(const std::string& id, int quality, player::Source& src, std::strin
         // The first answer to a guest with no visitor id is "sign in to confirm you're not a bot", and it carries the id; asked
         // again with it the same client plays. A live video went on to ANDROID_VR instead, whose live segments stop after
         // about 25 seconds (the player ran out of video and stopped).
-        const int tries = c == &VISIONOS ? 2 : 1;
+        int tries = c == &VISIONOS ? 2 : 1;
         bool done = false;
+        int visitors = 0;  // ids given up
+        // The last address was refused in the middle of the video: a new one for the same visitor would be too.
+        if (c == &VISIONOS && src.link_refused) set_player_visitor("");
         for (int attempt = 0; attempt < tries && !done; attempt++) {
+            if (src.resolve_cancel && src.resolve_cancel->load()) return false;
             std::string err;
-            if (try_client(*c, id, quality, src, err)) {
+            bool cut_short = false;
+            // The fourth visitor's answer is taken as it is: a minute of the video, and then another try, is better than none.
+            if (try_client(*c, id, quality, src, err, "", c == &VISIONOS && visitors < 3 ? &cut_short : nullptr)) {
                 if (!src.live) take_segments();
                 return true;
+            }
+            if (cut_short) {
+                visitors++;
+                set_player_visitor("");
+                log_message(LOG_OK, "YouTube", "%s: these files would stop after a minute; asking as another visitor (%d)", id.c_str(), visitors);
+                tries = attempt + 3;  // one answer to get the id, one to use it
+                continue;
             }
             log_message(LOG_WARNING, "YouTube", "%s client failed for %s: %s%s", c->name, id.c_str(), err.c_str(),
                         attempt + 1 < tries ? " (asking again)" : "");

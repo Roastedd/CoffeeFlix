@@ -97,7 +97,7 @@ const std::vector<Fixture>& fixtures() {
          Verdict::READY, "", "h264", 1280, 720, 2, 0},
         {"limited_no_sound.mkv",
          "-f lavfi -i testsrc2=size=640x360:rate=25:duration=1 -f lavfi -i sine=duration=1 "
-         "-c:v libx264 -preset ultrafast -pix_fmt yuv420p -c:a wmav2 -shortest",
+         "-c:v libx264 -preset ultrafast -pix_fmt yuv420p -c:a tta -shortest",
          Verdict::LIMITED, "No sound: unsupported audio", "h264", 640, 360, 0, 0},
         {"ready_ac3.mkv",
          "-f lavfi -i testsrc2=size=640x360:rate=25:duration=1 -f lavfi -i sine=duration=1 "
@@ -109,7 +109,8 @@ const std::vector<Fixture>& fixtures() {
          "-f lavfi -i sine=duration=1 -f lavfi -i color=red:size=300x300:duration=0.04 -map 0 -map 1 -c:a libmp3lame "
          "-c:v mjpeg -frames:v 1 -disposition:v attached_pic -id3v2_version 3",
          Verdict::READY, "", "", 0, 0, 0, 0},
-        {"convert_song.wma", "-f lavfi -i sine=duration=1 -c:a wmav2", Verdict::CONVERT, "Audio format needs conversion", "", 0,
+        {"ready_song.wma", "-f lavfi -i sine=duration=1 -c:a wmav2", Verdict::READY, "", "", 0, 0, 0, 0},
+        {"convert_song.tta", "-f lavfi -i sine=duration=1 -c:a tta", Verdict::CONVERT, "Audio format needs conversion", "", 0,
          0, 0, 0},
         {"unknown_garbage.mp4", "", Verdict::UNKNOWN, "Couldn't check this file", "", 0, 0, 0, 0},
         {"unknown_missing.mp4", "", Verdict::UNKNOWN, "Couldn't check this file", "", 0, 0, 0, 0},

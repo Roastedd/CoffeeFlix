@@ -50,6 +50,8 @@ std::deque<std::string> g_recent;  // the last lines, for log_lines_since
 uint64_t g_count = 0;              // lines logged so far
 std::thread* g_writer = nullptr;   // never deleted: log_shutdown joins it
 bool g_stop = false;
+std::atomic<bool> g_writer_done{false};
+std::atomic<bool> g_abandoned{false};  // the writer didn't come back from the card (log_shutdown): nothing is written after that
 
 std::mutex g_io;  // the console and the file
 FILE* g_file = nullptr;
@@ -71,7 +73,7 @@ void start_file_over() {
     }
 }
 
-void write_out(const Line& l) {
+void write_out(const Line& l, bool last = true) {  // last: of the lines that go to the card together
     std::lock_guard<std::mutex> lock(g_io);
     std::fputs(l.console.c_str(), stdout);
     std::fflush(stdout);
@@ -80,14 +82,18 @@ void write_out(const Line& l) {
         start_file_over();
         if (!g_file) return;
     }
+    iomark::Scope io("log", g_file_path.c_str());  // (from here: a full buffer goes to the card in fputs already)
     if (std::fputs(l.file.c_str(), g_file) >= 0) g_file_bytes += (long)l.file.size();
     g_file_tail.push_back(l.file);
     if (g_file_tail.size() > FILE_CARRY) g_file_tail.pop_front();
+    static uint32_t since = 0;  // under g_io: lines not yet written through
+    since++;
+    if (!last) return;
     // Written through to the card: the last lines matter most when the console froze.
-    iomark::Scope io("log", g_file_path.c_str());
     std::fflush(g_file);
     fsync(fileno(g_file));
-    g_written.fetch_add(1);
+    g_written.fetch_add(since);
+    since = 0;
 }
 
 void writer_loop() {
@@ -96,13 +102,19 @@ void writer_loop() {
     std::unique_lock<std::mutex> lock(g_mutex);
     for (;;) {
         g_cv.wait(lock, [] { return g_stop || !g_pending.empty(); });
-        if (g_pending.empty()) return;  // stopping, and all written
-        Line l = std::move(g_pending.front());
-        g_pending.pop_front();
+        if (g_pending.empty()) break;  // stopping, and all written
+        // All that wait, and then one trip to the card for the lot (a start has 200 lines, at 7 to 30 ms each).
+        std::deque<Line> batch;
+        batch.swap(g_pending);
         lock.unlock();
-        write_out(l);
+        for (size_t i = 0; i < batch.size(); i++) {
+            write_out(batch[i], i + 1 == batch.size());
+            if (g_abandoned) return;  // the process is ending: the lists may be gone
+        }
         lock.lock();
     }
+    lock.unlock();
+    g_writer_done = true;
 }
 
 }  // namespace
@@ -153,7 +165,7 @@ void log_message(LogLevel level, const char* system, const char* format, ...) {
         g_cv.notify_one();
     } else {
         lock.unlock();
-        write_out(l);
+        if (!g_abandoned) write_out(l);
     }
 }
 
@@ -191,7 +203,15 @@ void log_shutdown() {
         g_stop = true;
     }
     g_cv.notify_one();
-    g_writer->join();
+    // A healthy card takes a moment for what is left. One that doesn't answer must not hold the closing up: without this limit the main
+    // thread waited here until the exit watchdog ended the process under it.
+    for (int waited = 0; waited < 3000 && !g_writer_done; waited += 10) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    if (g_writer_done) {
+        g_writer->join();
+    } else {
+        g_abandoned = true;
+        g_writer->detach();
+    }
 }
 
 uint64_t log_lines_since(uint64_t from, std::string& out, size_t max_bytes) {

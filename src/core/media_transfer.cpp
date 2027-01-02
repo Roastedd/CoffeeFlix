@@ -32,9 +32,11 @@
 namespace media_transfer {
 struct Server::State {
     std::atomic<bool> stop{false};
+    std::atomic<bool> failed{false}; // the folder or the page couldn't be read: status.error says so, nothing listens any more
     std::atomic<unsigned> cancel{0};
     int listener = -1;
     unsigned uploads = 0;
+    bool count_free = false; // the page asked for the free space before it was known (receiver's thread only)
     std::string folder, token, path, authority, page;
     mutable std::mutex mutex;
     Status status;
@@ -59,28 +61,35 @@ int64_t free_space(const std::string& path) {
     return -1;
 #endif
 }
-bool send_all(int fd, const std::string& data) {
+// poll(), with a pause when it fails at once: with the network gone the loops here would go round without one.
+bool wait_ready(pollfd* p, nfds_t count, int ms) {
+    const int n = poll(p, count, ms);
+    if (n < 0) std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+    return n > 0;
+}
+// Gives up when it would have to wait and the receiver is being closed.
+bool send_all(const Server::State& s, int fd, const std::string& data) {
     size_t at = 0; const double deadline = util::now_seconds() + 2;
     while (at < data.size()) {
         if (util::now_seconds() > deadline) return false;
-        pollfd ready{fd, POLLOUT, 0}; if (poll(&ready, 1, 100) <= 0) continue;
+        pollfd ready{fd, POLLOUT, 0}; if (!wait_ready(&ready, 1, 100)) { if (s.stop) return false; continue; }
 #if defined(MSG_NOSIGNAL) && !defined(__WIIU__)
         const int flags = MSG_NOSIGNAL | MSG_DONTWAIT;
 #else
         const int flags = MSG_DONTWAIT;
 #endif
         auto n = send(fd, data.data() + at, data.size() - at, flags);
-        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) continue;
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) { if (s.stop) return false; continue; }
         if (n <= 0) return false;
         at += (size_t)n;
     }
     return true;
 }
-void answer(int fd, int status, const std::string& body, const std::string& token, bool html = false) {
-    send_all(fd, util::fmt("HTTP/1.1 %d %s\r\nContent-Length: %zu\r\nContent-Type: %s; charset=utf-8\r\n"
+void answer(const Server::State& s, int fd, int status, const std::string& body, bool html = false) {
+    send_all(s, fd, util::fmt("HTTP/1.1 %d %s\r\nContent-Length: %zu\r\nContent-Type: %s; charset=utf-8\r\n"
         "Connection: close\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nX-Content-Type-Options: nosniff\r\n"
         "Content-Security-Policy: default-src 'none'; script-src 'nonce-%s'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'\r\n\r\n",
-        status, status == 200 ? "OK" : "Error", body.size(), html ? "text/html" : "application/json", token.c_str()) + body);
+        status, status == 200 ? "OK" : "Error", body.size(), html ? "text/html" : "application/json", s.token.c_str()) + body);
 }
 std::string result(const char* key, const std::string& value) {
     json::Doc d(json_object()); json_object_set_new(d.get(), key, json_string(value.c_str())); return json::dump(d.get());
@@ -122,17 +131,27 @@ bool number(const std::string& s, uint64_t& out) {
 }
 // The card's free space, counted once and then kept up by what is written. On the Wii U the system counts it by reading
 // the card's whole allocation table: on a big card that took 25 s, and it was done on the main thread when the Receive
-// files page opened (the app stood still) and again for every upload and every page load. Only the receiver's thread counts.
+// files page opened (the app stood still) and again for every upload and every page load. Only the receiver's thread counts, and
+// not before the page or an upload needs it: while it does, everything else that wants the card waits behind it.
 std::mutex g_free_m;
 int64_t g_free = -1;
-int64_t known_free(const std::string& folder) {
-    {
-        std::lock_guard<std::mutex> lock(g_free_m);
-        if (g_free >= 0) return g_free;
-    }
-    const int64_t free = free_space(folder);
+bool g_counting = false; // one receiver at a time: the one before may still be at it when the page is opened again
+int64_t counted_free() { // -1: not counted (yet)
     std::lock_guard<std::mutex> lock(g_free_m);
-    g_free = free;
+    return g_free;
+}
+int64_t known_free(const Server::State& s) {
+    while (true) {
+        {
+            std::lock_guard<std::mutex> lock(g_free_m);
+            if (g_free >= 0 || s.stop) return g_free;
+            if (!g_counting) { g_counting = true; break; }
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    const int64_t free = free_space(s.folder);
+    std::lock_guard<std::mutex> lock(g_free_m);
+    g_free = free; g_counting = false;
     return free;
 }
 void spent(int64_t bytes) {  // written to the card (negative: given back)
@@ -144,7 +163,7 @@ void recount() {  // the card said no: count again next time
     g_free = -1;
 }
 bool available(Server::State& s, uint64_t size) {
-    const int64_t free = known_free(s.folder);
+    const int64_t free = known_free(s);
     { std::lock_guard<std::mutex> lock(s.mutex); s.status.free_bytes = free; }
     return free < 0 || (uint64_t)free >= size + RESERVE;
 }
@@ -178,13 +197,13 @@ void serve(Server::State& s, int fd) {
     char bytes[64 << 10];
     while (!s.stop && (end = request.find("\r\n\r\n")) == std::string::npos) {
         if (request.size() >= 8192 || util::now_seconds() - last > 10) return;
-        pollfd p{fd, POLLIN, 0}; if (poll(&p, 1, 200) <= 0) continue;
+        pollfd p{fd, POLLIN, 0}; if (!wait_ready(&p, 1, 200)) continue;
         auto n = recv(fd, bytes, std::min<size_t>(sizeof(bytes), 8192 - request.size()), 0);
         if (n <= 0) return;
         request.append(bytes, (size_t)n);
     }
     if (s.stop || end == std::string::npos) return;
-    auto error = [&](int code, const char* message) { answer(fd, code, result("error", tr(message)), s.token); };
+    auto error = [&](int code, const char* message) { answer(s, fd, code, result("error", tr(message))); };
     auto lines = util::split(request.substr(0, end), '\n');
     auto first = util::split(util::trim(lines[0]), ' ');
     if (first.size() != 3 || first[2] != "HTTP/1.1") { error(400, N_("Invalid transfer request")); return; }
@@ -198,14 +217,15 @@ void serve(Server::State& s, int fd) {
     auto header = [&](const char* name) { auto it = headers.find(name); return it == headers.end() ? std::string() : it->second; };
     if (header("host") != s.authority || (headers.count("origin") && header("origin") != "http://" + s.authority) ||
         header("sec-fetch-site") == "cross-site") { error(403, N_("Open the link shown on your Wii U")); return; }
-    if (first[0] == "GET" && first[1] == s.path) { answer(fd, 200, s.page, s.token, true); return; }
+    if (first[0] == "GET" && first[1] == s.path) { answer(s, fd, 200, s.page, true); return; }
     const bool known = first[1] == s.path + "upload" || first[1] == s.path + "info";
     if (!known || header("x-upload-key") != s.token || (first[0] != "PUT" && first[0] != "GET") || (first[0] == "PUT" && first[1] != s.path + "upload")) {
         error(404, N_("Open the link shown on your Wii U")); return;
     }
     if (first[1] == s.path + "info") {
         json::Doc d(json_object()); auto* folders = json_array();
-        json_object_set_new(d.get(), "free", json_integer((json_int_t)known_free(s.folder)));
+        json_object_set_new(d.get(), "free", json_integer((json_int_t)counted_free()));
+        s.count_free = true; // after the answer: the page isn't held up for it
         json_object_set_new(d.get(), "max", json_integer((json_int_t)MAX_FILE));
         if (DIR* dir = opendir(s.folder.c_str())) {
             while (dirent* entry = readdir(dir)) {
@@ -216,14 +236,14 @@ void serve(Server::State& s, int fd) {
             closedir(dir);
         }
         json_object_set_new(d.get(), "folders", folders);
-        answer(fd, 200, json::dump(d.get()), s.token); return;
+        answer(s, fd, 200, json::dump(d.get())); return;
     }
     // Resume query: how much of this file an earlier attempt kept.
     if (first[0] == "GET") {
         uint64_t whole = 0; const auto& id = header("x-upload-id");
         if (!valid_upload_id(id) || !number(header("x-total-size"), whole) || !whole || whole > MAX_FILE) { error(400, N_("Invalid transfer request")); return; }
         const int64_t have = partial_size(partial_path(s.folder, id, whole));
-        answer(fd, 200, reply(nullptr, "", have > 0 && (uint64_t)have <= whole ? have : 0), s.token); return;
+        answer(s, fd, 200, reply(nullptr, "", have > 0 && (uint64_t)have <= whole ? have : 0)); return;
     }
     uint64_t len = 0, offset = 0, total = 0;
     if (headers.count("transfer-encoding") || !number(header("content-length"), len)) { error(411, N_("Invalid transfer request")); return; }
@@ -254,7 +274,7 @@ void serve(Server::State& s, int fd) {
         if (have == -2) { error(507, N_("Couldn't save the file")); return; }
         // A body that doesn't start where the kept bytes end tells the sender where they do (0 starts over).
         if (offset && (uint64_t)std::max<int64_t>(have, 0) != offset) {
-            answer(fd, 409, reply("error", tr("Transfer interrupted. Try again."), std::max<int64_t>(have, 0)), s.token); return;
+            answer(s, fd, 409, reply("error", tr("Transfer interrupted. Try again."), std::max<int64_t>(have, 0))); return;
         }
         if (!available(s, total - offset)) { error(507, N_("Not enough free space on the SD card")); return; }
         out = open(temp.c_str(), O_WRONLY | O_CREAT | (offset ? 0 : O_TRUNC), 0600);
@@ -292,7 +312,7 @@ void serve(Server::State& s, int fd) {
         const double idle = util::now_seconds() - last;
         if (idle > 30) { failure = tr("Transfer interrupted. Try again."); break; }
         pollfd p[2] = {{fd, POLLIN, 0}, {s.listener, POLLIN, 0}};
-        if (poll(p, 2, 200) <= 0) continue;
+        if (!wait_ready(p, 2, 200)) continue;
         if (!(p[0].revents & (POLLIN | POLLHUP | POLLERR))) {
             // Only a new connection is waiting. After a Wi-Fi drop the sender comes back on a new one while
             // this one never hears that the old one is gone: give it up (the kept bytes continue on the new one).
@@ -317,13 +337,13 @@ void serve(Server::State& s, int fd) {
     if (!failure.empty() && !keep) remove(temp.c_str());
     if (disk_trouble) recount();
     else if (!saved.empty() || keep) spent((int64_t)received);
-    const int64_t free = known_free(s.folder);
+    const int64_t free = known_free(s);
     { std::lock_guard<std::mutex> lock(s.mutex); s.status.active = false; s.status.free_bytes = free; s.status.interrupted = keep;
       s.status.error = failure; s.status.bytes_per_second = 0; s.status.seconds_left = -1;
       if (!saved.empty()) { ++s.status.completed; s.status.saved_name = folder_name.empty() ? saved : folder_name + "/" + saved; } }
-    if (!saved.empty()) { log_message(LOG_OK, "Transfer", "Received %llu bytes%s", (unsigned long long)total, offset ? " (resumed)" : ""); answer(fd, 200, result("saved", saved), s.token); }
-    else if (failure.empty()) answer(fd, 200, reply(nullptr, "", (int64_t)(offset + received)), s.token);
-    else answer(fd, 409, reply("error", failure, keep ? (int64_t)(offset + received) : -1), s.token);
+    if (!saved.empty()) { log_message(LOG_OK, "Transfer", "Received %llu bytes%s", (unsigned long long)total, offset ? " (resumed)" : ""); answer(s, fd, 200, result("saved", saved)); }
+    else if (failure.empty()) answer(s, fd, 200, reply(nullptr, "", (int64_t)(offset + received)));
+    else answer(s, fd, 409, reply("error", failure, keep ? (int64_t)(offset + received) : -1));
 }
 std::string page(const std::string& token) {
     std::string html; if (!util::read_file(platform::content_dir() + "/transfer.html", html)) return "";
@@ -356,28 +376,48 @@ std::string page(const std::string& token) {
 }
 // After an early answer the sender may still be sending the body. Closing with unread data resets the
 // connection and the sender never sees the answer, so read (and drop) what is left for a moment.
-void linger(int fd, int listener) {
+void linger(const Server::State& s, int fd) {
     char sink[16 << 10]; size_t left = 8 << 20; const double end = util::now_seconds() + 1.5;
-    while (left && util::now_seconds() < end) {
-        pollfd p[2] = {{fd, POLLIN, 0}, {listener, POLLIN, 0}};
-        if (poll(p, 2, 100) <= 0) continue;
+    while (left && !s.stop && util::now_seconds() < end) {
+        pollfd p[2] = {{fd, POLLIN, 0}, {s.listener, POLLIN, 0}};
+        if (!wait_ready(p, 2, 100)) continue;
         if (!(p[0].revents & (POLLIN | POLLHUP | POLLERR))) return; // someone else is waiting
         auto n = recv(fd, sink, std::min(sizeof(sink), left), 0);
         if (n <= 0) return;
         left -= (size_t)n;
     }
 }
-void run(std::shared_ptr<Server::State> s) {
+// The receivers' threads that have not ended: one is not waited for when its page is left (it may be in a card call that takes 25 s),
+// only when the app closes.
+std::atomic<int> g_live{0};
+struct Live { ~Live() { --g_live; } }; // counted by whoever starts the thread
+// The card's part of opening: on the receiver's thread, as the card may be busy with a count (known_free) for a long time.
+const char* prepare(Server::State& s) {
+    struct stat dir{};
+    if (!util::make_dirs(s.folder) || lstat(s.folder.c_str(), &dir) != 0 || !S_ISDIR(dir.st_mode)) return N_("Can't open this folder");
+    remove_stale(s.folder);
+    s.page = page(s.token);
+    return s.page.empty() ? N_("Couldn't open the transfer page") : nullptr;
+}
+void run(std::shared_ptr<Server::State> state) {
+    const Live live;
+    const auto s = std::move(state); // let go before `live` says that this one has ended
     cpu::ThreadTag tag("receive files");
-    const int64_t free = known_free(s->folder);
-    { std::lock_guard<std::mutex> lock(s->mutex); s->status.free_bytes = free; }
+    if (const char* problem = prepare(*s)) {
+        { std::lock_guard<std::mutex> lock(s->mutex); s->status.error = tr(problem); }
+        s->failed = true;
+        close(s->listener);
+        return;
+    }
+    { const int64_t free = counted_free(); std::lock_guard<std::mutex> lock(s->mutex); s->status.free_bytes = free; }
     while (!s->stop) {
-        pollfd p{s->listener, POLLIN, 0}; if (poll(&p, 1, 200) <= 0) continue;
-        int fd = accept(s->listener, nullptr, nullptr); if (fd < 0) continue;
+        if (s->count_free) { s->count_free = false; available(*s, 0); } // for the page's next look, and the console's own
+        pollfd p{s->listener, POLLIN, 0}; if (!wait_ready(&p, 1, 200)) continue;
+        int fd = accept(s->listener, nullptr, nullptr); if (fd < 0) { std::this_thread::sleep_for(std::chrono::milliseconds(50)); continue; }
 #ifdef SO_NOSIGPIPE
         int on = 1; setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof(on));
 #endif
-        serve(*s, fd); linger(fd, s->listener); close(fd);
+        serve(*s, fd); linger(*s, fd); close(fd);
     }
     close(s->listener);
 }
@@ -410,14 +450,10 @@ bool valid_upload_id(const std::string& id) {
 }
 Server::Server(std::string folder) : state_(std::make_shared<State>()) {
     auto& s = *state_; s.folder = std::move(folder);
-    struct stat dir{};
-    if (!util::make_dirs(s.folder) || lstat(s.folder.c_str(), &dir) != 0 || !S_ISDIR(dir.st_mode)) { s.status.error = tr("Can't open this folder"); return; }
     const auto ip = platform::ip_address(); if (ip.empty() || ip == "0.0.0.0") { s.status.error = tr("Connect to Wi-Fi to receive files"); return; }
-    remove_stale(s.folder);
     s.token = session_key();
     if (s.token.empty()) { s.status.error = tr("Couldn't start the receiver"); return; }
-    s.path = "/receive/" + s.token + "/"; s.page = page(s.token);
-    if (s.page.empty()) { s.status.error = tr("Couldn't open the transfer page"); return; }
+    s.path = "/receive/" + s.token + "/";
     int fd = socket(AF_INET, SOCK_STREAM, 0); if (fd < 0) { s.status.error = tr("Couldn't start the receiver"); return; }
     int on = 1; setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on)); int port = 0;
     for (int p = 8080; p < 8090 && !port; ++p) {
@@ -425,11 +461,19 @@ Server::Server(std::string folder) : state_(std::make_shared<State>()) {
         if (bind(fd, (sockaddr*)&addr, sizeof(addr)) == 0) port = p;
     }
     if (!port || listen(fd, 4) != 0) { close(fd); s.status.error = tr("Couldn't start the receiver"); return; }
-    s.listener = fd; s.authority = ip + ":" + std::to_string(port);  // the free space: counted on the receiver's thread
-    url_ = "http://" + s.authority + s.path; worker_ = std::thread(run, state_);
+    s.listener = fd; s.authority = ip + ":" + std::to_string(port);  // the folder and the page: read on the receiver's thread
+    url_ = "http://" + s.authority + s.path; ++g_live; std::thread(run, state_).detach(); // it closes the listener once it sees `stop`
     log_message(LOG_OK, "Transfer", "Receiver listening on port %d", port);
 }
-Server::~Server() { state_->stop = true; if (worker_.joinable()) worker_.join(); }
+Server::~Server() { state_->stop = true; }
+bool shutdown(int wait_ms) {
+    for (int waited = 0; g_live > 0; waited += 10) {
+        if (waited >= wait_ms) return false;
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    return true;
+}
+const std::string& Server::url() const { static const std::string none; return state_->failed ? none : url_; }
 Status Server::status() const { std::lock_guard<std::mutex> lock(state_->mutex); return state_->status; }
 void Server::cancel() { ++state_->cancel; }
 }

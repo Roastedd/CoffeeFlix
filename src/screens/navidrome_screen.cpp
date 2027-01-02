@@ -463,17 +463,18 @@ public:
                 Id tid = id(tg, (int64_t)i);
                 Item it = focusable(tid, r, tg);
                 if (it.focused) page_.focus_range(r.y + page_.scroll() - 10, r.b() + page_.scroll() + 10);
-                Rect br = r.offset(bump_x(tid), bump_y(tid));
-                gfx::fill_rrect(br, 12, gfx::lerp(Color(255, 255, 255, i % 2 ? 6 : 14), t.surface_focus, it.f));
-                Color fg = gfx::lerp(t.text, gfx::rgb(0x15121A), it.f);
-                Color fg2 = gfx::lerp(t.text3, Color(21, 18, 26, 160), it.f);
+                if (r.b() >= -20 && r.y <= H + 20) {  // only what is on the screen: a playlist has thousands
+                    Rect br = r.offset(bump_x(tid), bump_y(tid));
+                    gfx::fill_rrect(br, 12, gfx::lerp(Color(255, 255, 255, i % 2 ? 6 : 14), t.surface_focus, it.f));
+                    Color fg = gfx::lerp(t.text, gfx::rgb(0x15121A), it.f);
+                    Color fg2 = gfx::lerp(t.text3, Color(21, 18, 26, 160), it.f);
 
-                text::draw(font::body_bold, br.x + 30, br.cy() - 12, std::to_string((int)i + 1), fg2, text::CENTER);
-                std::string title_line = s.title;
-                if (!s.artist.empty()) title_line += " \xC2\xB7 " + s.artist;
-                text::draw_fit(font::body, br.x + 64, br.cy() - 12, br.w - 180, title_line, fg);
-                text::draw(font::small_bold, br.r() - 20, br.cy() - 10, util::format_duration(s.duration), fg2, text::RIGHT);
-
+                    text::draw(font::body_bold, br.x + 30, br.cy() - 12, std::to_string((int)i + 1), fg2, text::CENTER);
+                    std::string title_line = s.title;
+                    if (!s.artist.empty()) title_line += " \xC2\xB7 " + s.artist;
+                    text::draw_fit(font::body, br.x + 64, br.cy() - 12, br.w - 180, title_line, fg);
+                    text::draw(font::small_bold, br.r() - 20, br.cy() - 10, util::format_duration(s.duration), fg2, text::RIGHT);
+                }
                 if (it.clicked) play_songs(playlist_loader_.list.songs, (int)i, false);
                 y += 58;
             }

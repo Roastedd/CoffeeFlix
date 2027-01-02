@@ -15,7 +15,8 @@ void log_message(LogLevel level, const char* system, const char* format, ...);
 // freeze. The previous run's log is kept as coffeeflix-previous.log. The writing (the SD card can
 // take a while) happens on a thread of its own from here on, so no one waits for it.
 void log_to_file(const std::string& dir);
-// Writes out what's still waiting and ends that thread; lines after this are written directly.
+// Writes out what's still waiting and ends that thread; lines after this are written directly. Waits 3 s at most: with a card that
+// doesn't answer the rest of the log is lost.
 void log_shutdown();
 // How many lines wait for that thread (the card is slow, or stuck).
 size_t log_pending();

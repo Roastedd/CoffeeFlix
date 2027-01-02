@@ -3,12 +3,18 @@
 #include <curl/curl.h>
 
 #include <algorithm>
+#include <thread>
+#include <chrono>
 #include <atomic>
 #include <cctype>
 #include <cstdlib>
 #include <mutex>
+#include <utility>
 #include <vector>
 
+#if defined(__WIIU__)
+#include <mbedtls/ssl.h>
+#endif
 #include "core/i18n.hpp"
 #include "core/util.hpp"
 #include "logger/logger.hpp"
@@ -67,10 +73,24 @@ int sockopt_cb(void* big_buffers, curl_socket_t fd, curlsocktype) {
     return CURL_SOCKOPT_OK;
 }
 
+#if defined(__WIIU__)
+// The console's libcurl switches TLS session tickets off, and hardly any server resumes a session without one: the sessions g_share keeps
+// were never used, and every new connection paid the whole handshake (0.87 s on average in the console's logs, two in three of them to
+// a host already met in the same run). Switched on again here, which libcurl calls after its own settings. Should a handshake fail with
+// them on, they are off for the rest of the run.
+std::atomic<bool> g_tickets{true};
+CURLcode allow_tickets(CURL*, void* config, void*) {
+    if (g_tickets) mbedtls_ssl_conf_session_tickets((mbedtls_ssl_config*)config, MBEDTLS_SSL_SESSION_TICKETS_ENABLED);
+    return CURLE_OK;
+}
+#endif
+
 // Counts cancel_running() calls: a transfer that began in an earlier round ends.
 std::atomic<uint32_t> g_cancel_round{0};
 // The app is in the background or closing (set_background): see perform_once and progress_cb.
 std::atomic<bool> g_background{false};
+std::atomic<bool> g_offline{false};  // set_offline
+std::atomic<unsigned> g_net_round{0};  // counts the times the network went: connections kept from before one of them are dead, and say nothing
 
 struct Progress {
     const Request* req;
@@ -82,7 +102,7 @@ struct Progress {
 
 int progress_cb(void* clientp, curl_off_t, curl_off_t, curl_off_t, curl_off_t) {
     auto* p = (Progress*)clientp;
-    if (g_cancel_round.load() != p->round) {
+    if (g_cancel_round.load() != p->round || g_offline) {
         p->gave_up = true;
         return 1;
     }
@@ -114,6 +134,13 @@ std::mutex g_share_m[CURL_LOCK_DATA_LAST];
 void share_lock(CURL*, curl_lock_data data, curl_lock_access, void*) { g_share_m[data].lock(); }
 void share_unlock(CURL*, curl_lock_data data, void*) { g_share_m[data].unlock(); }
 
+// Requests on the way, for shutdown(): some are made by threads nobody waits for (YouTube's popular searches).
+std::atomic<int> g_in_flight{0};
+struct InFlight {
+    InFlight() { g_in_flight++; }
+    ~InFlight() { g_in_flight--; }
+};
+
 // Pool of easy handles so keep-alive connections (and their TLS sessions) are
 // reused across requests: a TLS handshake costs a lot on Espresso. (No
 // thread_local: the Wii U's RPX format doesn't support TLS relocations.)
@@ -121,6 +148,7 @@ std::mutex g_pool_m;
 struct Pooled {
     CURL* handle;
     std::string host;  // where its connection (if it kept one) goes
+    unsigned round;    // g_net_round when it was put away
 };
 std::vector<Pooled> g_pool;
 
@@ -138,11 +166,12 @@ std::string host_of(const std::string& url) {
 // A handle that talked to this host last (its open connection is the one the request needs), else a new one: a handle
 // taken at random drops its connection to another host and opens a new one, and every new one is a TLS handshake (1-2 s of
 // the console's CPU) and a socket that the console is slow to give back. Many pictures of one site at once did exactly that.
-CURL* acquire_handle(const std::string& host) {
+CURL* acquire_handle(const std::string& host, unsigned& round) {
     std::lock_guard<std::mutex> lk(g_pool_m);
     for (size_t i = g_pool.size(); i-- > 0;) {
         if (g_pool[i].host == host) {
             CURL* h = g_pool[i].handle;
+            round = g_pool[i].round;
             g_pool.erase(g_pool.begin() + i);
             return h;
         }
@@ -157,7 +186,7 @@ CURL* acquire_handle(const std::string& host) {
 
 void release_handle(CURL* h, const std::string& host) {
     std::lock_guard<std::mutex> lk(g_pool_m);
-    if (g_pool.size() < 8) g_pool.push_back({h, host});  // images, tasks and the log fetch at once
+    if (g_pool.size() < 8) g_pool.push_back({h, host, g_net_round});  // images, tasks and the log fetch at once
     else curl_easy_cleanup(h);
 }
 
@@ -199,7 +228,11 @@ void init(const std::string& ca_bundle_path, void (*socket_setup)(int fd)) {
     }
 }
 
-void shutdown() {
+bool shutdown() {
+    // Cancelled by now, they end within half a second or so. One that doesn't (a name lookup can't be interrupted) still uses all
+    // of this: then it is left as it is, for the end of the process, rather than taken away from under it.
+    for (int i = 0; i < 100 && g_in_flight > 0; i++) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    if (g_in_flight > 0) return false;
     {
         std::lock_guard<std::mutex> lk(g_pool_m);
         for (const Pooled& p : g_pool) curl_easy_cleanup(p.handle);
@@ -208,6 +241,7 @@ void shutdown() {
     // Still in use by a download that didn't stop in time: left to the process's end.
     if (g_share && curl_share_cleanup(g_share) == CURLSHE_OK) g_share = nullptr;
     curl_global_cleanup();
+    return true;
 }
 
 Connection::~Connection() {
@@ -217,6 +251,11 @@ std::atomic<bool> g_paused{false};
 void cancel_running() { g_cancel_round++; }
 void set_paused(bool paused) { g_paused = paused; }
 void set_background(bool background) { g_background = background; }
+void set_offline(bool offline) {
+    if (offline && !g_offline) g_net_round++;
+    g_offline = offline;
+}
+bool offline() { return g_offline; }
 bool paused() { return g_paused.load(); }
 void set_verify_tls(bool verify) { g_verify = verify; }
 bool verify_tls() { return g_verify; }
@@ -237,6 +276,7 @@ double retry_after(const Response& response, int64_t unix_now) {
 }
 
 Response perform(const Request& req) {
+    const InFlight in_flight;
     Response resp;
     if (g_paused) {
         resp.error = "Network paused";
@@ -246,9 +286,17 @@ Response perform(const Request& req) {
         resp.error = "App in the background";
         return resp;
     }
+    if (g_offline) {
+        resp.error = tr("No network connection is available.");
+        resp.curl_code = CURLE_COULDNT_RESOLVE_HOST;  // never sent
+        return resp;
+    }
     const std::string log_url = req.private_url ? "[private URL]" : req.url.substr(0, 96);
     if (req.connection && !req.connection->curl_) req.connection->curl_ = curl_easy_init();
-    CURL* curl = req.connection ? (CURL*)req.connection->curl_ : acquire_handle(host_of(req.url));
+    const unsigned net_round = g_net_round;
+    unsigned kept_from = net_round;
+    if (req.connection) kept_from = std::exchange(req.connection->net_round_, net_round);
+    CURL* curl = req.connection ? (CURL*)req.connection->curl_ : acquire_handle(host_of(req.url), kept_from);
     if (!curl) {
         resp.error = "curl init failed";
         return resp;
@@ -284,8 +332,11 @@ Response perform(const Request& req) {
     curl_easy_setopt(curl, CURLOPT_DNS_CACHE_TIMEOUT, 600L);
     curl_easy_setopt(curl, CURLOPT_USERAGENT, user_agent());
     curl_easy_setopt(curl, CURLOPT_TCP_KEEPALIVE, 1L);
-    if (req.fresh_connection) curl_easy_setopt(curl, CURLOPT_FRESH_CONNECT, 1L);
+    if (req.fresh_connection || kept_from != net_round) curl_easy_setopt(curl, CURLOPT_FRESH_CONNECT, 1L);
     if (g_share) curl_easy_setopt(curl, CURLOPT_SHARE, g_share);
+#if defined(__WIIU__)
+    curl_easy_setopt(curl, CURLOPT_SSL_CTX_FUNCTION, allow_tickets);
+#endif
     // Each pooled handle keeps its last connection only: the Wii U runs out of sockets after a
     // few dozen, and handles that talked to many hosts (logos, thumbnails) would hoard them.
     curl_easy_setopt(curl, CURLOPT_MAXCONNECTS, 1L);
@@ -339,6 +390,10 @@ Response perform(const Request& req) {
     double t0 = util::now_seconds();
     progress.started = t0;
     CURLcode rc = curl_easy_perform(curl);
+#if defined(__WIIU__)
+    if (rc == CURLE_SSL_CONNECT_ERROR && g_tickets.exchange(false))
+        log_message(LOG_WARNING, "HTTP", "A secure handshake failed: no resumed sessions for the rest of this run");
+#endif
     double took = util::now_seconds() - t0;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &resp.status);
     long tls_verify_result = 0;
@@ -375,6 +430,7 @@ Response perform(const Request& req) {
     if (rc != CURLE_OK) {
         bool cancelled = sink.stopped || progress.gave_up || (req.cancel && req.cancel->load());
         if (sink.overflow) resp.error = tr("Response too large");
+        else if (progress.gave_up && g_offline && !(req.cancel && req.cancel->load())) resp.error = tr("No network connection is available.");
         else if (cancelled) resp.error = "Cancelled";
         else resp.error = friendly_error(rc);
         if (!cancelled) {  // asked for: not worth a line

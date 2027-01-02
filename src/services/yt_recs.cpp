@@ -3,20 +3,25 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <ctime>
+#include <functional>
 #include <future>
 #include <map>
 #include <mutex>
 #include <random>
 #include <set>
 
+#include "core/i18n.hpp"
 #include "core/json.hpp"
 #include "core/store.hpp"
 #include "core/tasks.hpp"
 #include "core/util.hpp"
 #include "logger/logger.hpp"
 #include "services/locale_bias.hpp"
+#include "services/yt_feeds.hpp"
 
 namespace yt_recs {
 
@@ -281,6 +286,76 @@ void request_category(const std::string& id) {
     });
 }
 
+// --- answers several pages ask for -----------------------------------------------------
+
+// A feed takes several requests, and Home, the YouTube page and a topic's own page may want the same one at the same moment.
+// The first who asks makes it and the others share what comes; another feed isn't held up by it. No lock is held meanwhile.
+struct Shared {
+    youtube::Results res;  // the last that had something in it
+    int version = -1;
+    int64_t at = 0;
+    bool making = false;
+    int made = 0;          // how many there were, so that one who waited knows that `res` is new
+    std::string error;     // why the last couldn't be made, for FAILURE_KEPT seconds
+    double failed_at = -1e9;
+};
+std::mutex g_shared_m;
+std::condition_variable g_shared_cv;
+std::map<std::string, Shared> g_shared;  // entries stay, so they can be pointed at
+
+youtube::Results failed(const std::string& why) {
+    youtube::Results r;
+    r.error = why;
+    return r;
+}
+youtube::Results cancelled() { return failed("Cancelled"); }
+
+// The answer `key`: the kept one if `kept` takes it (called with the lock, the network is not for it), the one being made, or a new
+// one from `make`. `version` is what version() was when it was asked for.
+youtube::Results shared_answer(const std::string& key, int version, const youtube::Alive& alive,
+                               const std::function<bool(const Shared&, youtube::Results&)>& kept,
+                               const std::function<youtube::Results()>& make) {
+    const double asked = util::now_seconds();
+    std::unique_lock<std::mutex> lk(g_shared_m);
+    Shared& s = g_shared[key];
+    const int made_before = s.made;
+    for (;;) {
+        youtube::Results out;
+        if (s.made != made_before) return s.res;  // it came while this waited
+        if (!s.res.items.empty() && kept(s, out)) return out;
+        if (util::now_seconds() - s.failed_at < youtube::FAILURE_KEPT) return failed(s.error);
+        if (!s.making) break;
+        if (youtube::gone(alive)) return cancelled();
+        // Longer than its requests may take: whoever makes it is stuck, and this worker is wanted elsewhere.
+        if (util::now_seconds() - asked > 60) return failed(tr("YouTube request failed"));
+        g_shared_cv.wait_for(lk, std::chrono::milliseconds(250));
+    }
+    s.making = true;
+    lk.unlock();
+    struct Finished {  // however it ends (no memory, no thread), the others don't wait for it any longer
+        Shared& s;
+        ~Finished() {
+            std::lock_guard<std::mutex> lk(g_shared_m);
+            s.making = false;
+            g_shared_cv.notify_all();
+        }
+    } finished{s};
+    const double began = util::now_seconds();
+    youtube::Results r = make();
+    if (youtube::gone(alive)) return r;  // cut short: neither an answer to keep nor a failure
+    std::lock_guard<std::mutex> keep(g_shared_m);
+    if (!r.items.empty()) {
+        s.res = r;
+        s.version = version;
+        s.at = now();
+        s.made++;
+    } else if (!r.ok && youtube::remember_failure(r.error, util::now_seconds() - began)) {
+        s.error = r.error;
+        s.failed_at = util::now_seconds();
+    }
+    return r;
+}
+
 }  // namespace
 
 void on_watch(const youtube::Video& v, double watched, bool finished) {
@@ -385,7 +460,7 @@ void reset() {
     locale_bias::reset();
 }
 
-static youtube::Results build_feed() {
+static youtube::Results build_feed(const youtube::Alive& alive) {
     Brain b;
     {
         std::lock_guard<std::mutex> lk(g_m);
@@ -446,13 +521,13 @@ static youtube::Results build_feed() {
     };
     std::vector<Job> jobs;
     for (size_t i : seeds)
-        jobs.push_back({RELATED, std::async(std::launch::async, youtube::related, b.history[i].id)});
+        jobs.push_back({RELATED, std::async(std::launch::async, [id = b.history[i].id, alive] { return youtube::related(id, alive); })});
     for (size_t i : chans)
-        jobs.push_back({SUBSCRIPTION, std::async(std::launch::async, [id = subs[i].id] { return youtube::channel_videos(id); })});
+        jobs.push_back({SUBSCRIPTION, std::async(std::launch::async, [id = subs[i].id, alive] { return youtube::channel_videos(id, alive); })});
     for (auto& q : queries)
-        jobs.push_back({DISCOVERY, std::async(std::launch::async, [q] { return youtube::search(q, youtube::PARAMS_VIDEOS); })});
+        jobs.push_back({DISCOVERY, std::async(std::launch::async, [q, alive] { return youtube::search(q, youtube::PARAMS_VIDEOS, "", alive); })});
     // Little to go on yet (nothing watched to find related videos for): fill up with what's popular.
-    if (seeds.empty() || jobs.size() < 4) jobs.push_back({POPULAR, std::async(std::launch::async, youtube::trending)});
+    if (seeds.empty() || jobs.size() < 4) jobs.push_back({POPULAR, std::async(std::launch::async, [alive] { return youtube::trending(alive); })});
 
     struct Candidate {
         youtube::Video v;
@@ -482,6 +557,7 @@ static youtube::Results build_feed() {
             cands[v.id] = Candidate{v, bonus};
         }
     }
+    if (youtube::gone(alive)) return cancelled();  // nobody sees it: nothing below was shown
 
     // Score: how well it matches your interests and channels, plus exploration noise; things you've
     // already been shown recently sink, and repeatedly ignored ones drop out for a while.
@@ -621,22 +697,22 @@ bool hidden(const youtube::Video& v) {
 }
 
 // Home and the YouTube page ask for the feed at the same time; building it takes several
-// searches (slow on a Wii U), so it is built once and shared for 10 minutes. A second caller
-// waits for the first one's result.
-youtube::Results for_you() {
-    static std::mutex m;
-    static youtube::Results cached;
-    static int cached_version = -1;
-    static int64_t cached_at = 0;
-    std::lock_guard<std::mutex> lk(m);
-    int v = version();
-    int64_t age = now() - cached_at;
-    if (!cached.items.empty() && v == cached_version && age < 10 * 60) return cached;
-    // Something new was learned. A rebuild keeps the Wi-Fi busy for several seconds, often just as
-    // the next video starts, so it waits 5 minutes: until then, the same feed without what was
-    // watched or turned down since.
-    if (!cached.items.empty() && age < 5 * 60) {
-        youtube::Results r = cached;
+// searches (slow on a Wii U), so it is built once and shared for 10 minutes.
+youtube::Results for_you() { return for_you(youtube::Alive()); }
+
+youtube::Results for_you(const youtube::Alive& alive) {
+    const int v = version();
+    return shared_answer("for you", v, alive, [v](const Shared& s, youtube::Results& out) {
+        const int64_t age = now() - s.at;
+        if (v == s.version && age < 10 * 60) {
+            out = s.res;
+            return true;
+        }
+        // Something new was learned. A rebuild keeps the Wi-Fi busy for several seconds, often just as
+        // the next video starts, so it waits 5 minutes: until then, the same feed without what was
+        // watched or turned down since.
+        if (age >= 5 * 60) return false;
+        youtube::Results r = s.res;
         {
             std::lock_guard<std::mutex> lk2(g_m);
             int64_t t = now();
@@ -651,32 +727,17 @@ youtube::Results for_you() {
             };
             r.items.erase(std::remove_if(r.items.begin(), r.items.end(), gone), r.items.end());
         }
-        if (r.items.size() >= 12) return r;
-    }
-    youtube::Results r = build_feed();
-    if (!r.items.empty()) {
-        cached = r;
-        cached_version = v;
-        cached_at = now();
-    }
-    return r;
+        if (r.items.size() < 12) return false;
+        out = std::move(r);
+        return true;
+    }, [&] { return build_feed(alive); });
 }
-
 
 // A topic's page, built for the viewer. The popular lists are the world's most viewed, which is mostly not what
 // anyone here watches; this starts from what they watched in that category: videos YouTube relates to their
 // last few, more from the channels (artists) they watch most, a search from the words of those titles. The
 // popular list (without what is made for another country) fills what's left.
-youtube::Results topic_feed(const std::string& topic, const std::string& fallback_query) {
-    static std::mutex m;
-    struct Cached { youtube::Results res; int version = -1; int64_t at = 0; };
-    static std::map<std::string, Cached> cache;
-    std::lock_guard<std::mutex> lk(m);
-    const int v = version();
-    auto hit = cache.find(topic);
-    if (hit != cache.end() && !hit->second.res.items.empty() && hit->second.version == v && now() - hit->second.at < 10 * 60)
-        return hit->second.res;
-
+static youtube::Results build_topic(const std::string& topic, const std::string& fallback_query, int v, const youtube::Alive& alive) {
     Brain b;
     {
         std::lock_guard<std::mutex> lk2(g_m);
@@ -696,13 +757,13 @@ youtube::Results topic_feed(const std::string& topic, const std::string& fallbac
         std::future<youtube::Results> result;
     };
     std::vector<Job> jobs;
-    jobs.push_back({POPULAR, std::async(std::launch::async, [fallback_query] { return youtube::search(fallback_query, youtube::PARAMS_POPULAR_WEEK); })});
+    jobs.push_back({POPULAR, std::async(std::launch::async, [fallback_query, alive] { return youtube::search(fallback_query, youtube::PARAMS_POPULAR_WEEK, "", alive); })});
     size_t seeds_used = 0, channels_used = 0, searches_used = 0;
     if (!mine.empty()) {
         std::vector<double> sw;
         for (auto* w : mine) sw.push_back((0.3 + w->fraction) * std::exp(-(double)(t - w->when) / (5.0 * DAY)) + 0.02);
         for (size_t i : pick(sw, 3, rng)) {
-            jobs.push_back({RELATED, std::async(std::launch::async, youtube::related, mine[i]->id)});
+            jobs.push_back({RELATED, std::async(std::launch::async, [id = mine[i]->id, alive] { return youtube::related(id, alive); })});
             seeds_used++;
         }
         std::map<std::string, double> by_channel;  // the channels (artists) watched most in the category
@@ -712,7 +773,7 @@ youtube::Results topic_feed(const std::string& topic, const std::string& fallbac
         for (auto& [id, score] : by_channel) best.push_back({score + std::max(0.0, b.channels.count(id) ? b.channels.at(id) : 0.0), id});
         std::sort(best.rbegin(), best.rend());
         for (size_t i = 0; i < best.size() && i < 2; i++) {
-            jobs.push_back({SUBSCRIPTION, std::async(std::launch::async, [id = best[i].second] { return youtube::channel_videos(id); })});
+            jobs.push_back({SUBSCRIPTION, std::async(std::launch::async, [id = best[i].second, alive] { return youtube::channel_videos(id, alive); })});
             channels_used++;
         }
         // The strongest words of the title of one video enjoyed make a search (as in the For you feed).
@@ -727,7 +788,7 @@ youtube::Results topic_feed(const std::string& topic, const std::string& fallbac
             std::string q;
             for (auto& w : words) q += (q.empty() ? "" : " ") + w;
             if (words.size() >= 2) {
-                jobs.push_back({DISCOVERY, std::async(std::launch::async, [q] { return youtube::search(q, youtube::PARAMS_VIDEOS); })});
+                jobs.push_back({DISCOVERY, std::async(std::launch::async, [q, alive] { return youtube::search(q, youtube::PARAMS_VIDEOS, "", alive); })});
                 searches_used++;
             }
         }
@@ -761,6 +822,7 @@ youtube::Results topic_feed(const std::string& topic, const std::string& fallbac
             cands[x.id] = Candidate{x, bonus};
         }
     }
+    if (youtube::gone(alive)) return cancelled();
     std::vector<Candidate> ranked;
     std::uniform_real_distribution<double> jitter(0, 0.1);
     for (auto& [id, c] : cands) {
@@ -796,8 +858,20 @@ youtube::Results topic_feed(const std::string& topic, const std::string& fallbac
     if (!out.ok) out.error = first_error;
     log_message(LOG_OK, "YouTube", "%s for you: %zu videos from %zu seeds, %zu channels, %zu searches (%zu watched in it, %zu candidates)",
                 topic.c_str(), out.items.size(), seeds_used, channels_used, searches_used, mine.size(), cands.size());
-    if (!out.items.empty()) cache[topic] = {out, v, now()};
     return out;
+}
+
+youtube::Results topic_feed(const std::string& topic, const std::string& fallback_query) {
+    return topic_feed(topic, fallback_query, youtube::Alive());
+}
+
+youtube::Results topic_feed(const std::string& topic, const std::string& fallback_query, const youtube::Alive& alive) {
+    const int v = version();
+    return shared_answer("topic:" + topic, v, alive, [v](const Shared& s, youtube::Results& out) {
+        if (s.version != v || now() - s.at >= 10 * 60) return false;
+        out = s.res;
+        return true;
+    }, [&] { return build_topic(topic, fallback_query, v, alive); });
 }
 
 }  // namespace yt_recs

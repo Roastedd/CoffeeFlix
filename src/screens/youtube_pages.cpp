@@ -48,10 +48,11 @@ void Feed::load() {
     if (loading || loaded) return;
     loading = true;
     auto f = fetch;
+    if (fetch_first) f = [first = fetch_first, alive = scope.token()](const std::string&) { return first(alive); };
     const std::string key = cache_key.empty() ? std::string() : store::active_profile() + "|" + cache_key;
     auto fresh = std::make_shared<std::atomic<bool>>(false);  // the new answer came: the kept one is no longer wanted
     if (!key.empty()) {
-        // What was kept, from a worker (the card isn't read on the main thread), shown until the network answers.
+        // What was kept, from the card's worker (it isn't read on the main thread), shown until the network answers.
         scope.run<youtube::Results>([key] {
             youtube::Results kept;
             int64_t age = 0;
@@ -62,7 +63,7 @@ void Feed::load() {
             res = std::move(kept);
             stale = true;
             loaded = true;  // shelves show it; `loading` stays on until the new one is in
-        });
+        }, tasks::LOCAL);  // (not behind the other shelves' requests)
     }
     const double began = util::now_seconds();
     scope.run<youtube::Results>([f, key, began] {
@@ -202,18 +203,23 @@ public:
         if (!ended) {
             ended_at_ = 0;
             video_->frame();
-            if (queued_) {  // picked on the GamePad remote's list: now the old player isn't in the middle of a frame
-                youtube::Video v = std::move(*queued_);
-                queued_.reset();
-                begin(std::move(v));
-            }
+        }
+        // Picked on the GamePad remote's list: now the old player isn't in the middle of a frame. Nor behind a menu or the keyboard,
+        // whose choices may still belong to it.
+        if (queued_ && !covered()) {
+            youtube::Video v = std::move(*queued_);
+            queued_.reset();
+            begin(std::move(v));
             return;
         }
+        if (!ended) return;
         using namespace ui;
         gfx::fill_rect(Rect(0, 0, W, H), gfx::BLACK);
         if (auto tex = player::video_texture()) { auto r = player::fit_rect((int)W,(int)H); gfx::image_rotated(tex,Rect(r.x,r.y,r.w,r.h),player::video_rotation()); }
         const bool ready = !next_.id.empty();
-        if (loading_ || ended_at_ == 0) ended_at_ = util::now_seconds();
+        // With a menu or the keyboard open over this card the next one doesn't start: what was opened may belong to this player, and
+        // a video starting under someone who is typing isn't wanted. The countdown begins once it is closed.
+        if (loading_ || ended_at_ == 0 || covered()) ended_at_ = util::now_seconds();
         EndCard card;
         card.kind = EndKind::VIDEO;
         card.title = current_.title; card.subtitle = current_.channel;
@@ -236,6 +242,7 @@ public:
         }
     }
 private:
+    static bool covered() { return menu_active() || prompt_active(); }
     void begin(youtube::Video video) {
         scope_.reset(); video_.reset(); current_=std::move(video); next_={}; requested_=loading_=cancelled_=false; ended_at_=0;
         if (seen_.size()>=100) seen_.clear();

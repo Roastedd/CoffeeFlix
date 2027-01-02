@@ -1,4 +1,5 @@
 // Settings: appearance, playback quality, region, network, accounts, about.
+#include <atomic>
 #include <cstring>
 #include <memory>
 #include <mutex>
@@ -22,6 +23,7 @@
 #include "core/lock.hpp"
 #include "services/kids.hpp"
 #include "core/store.hpp"
+#include "core/tasks.hpp"
 #include "core/thumb_pack.hpp"
 #include "core/util.hpp"
 #include "logger/logger.hpp"
@@ -69,7 +71,7 @@ const Choice VIDEO_DECODING{"video_decoding", {0, 1, 2}, {N_("Hardware"), N_("Ha
 // plays in software by itself.
 const Choice VIDEO_DECODING_ANDROID{"video_decoding", {0, 2}, {N_("Hardware"), N_("Software")}, 0};
 // Developers: video downloads at once (player/http_io.cpp; 0: its default).
-const Choice DEV_CONNECTIONS{"dev_connections", {0, 2, 4, 6}, {"Default (3)", "2", "4", "6"}, 0};
+const Choice DEV_CONNECTIONS{"dev_connections", {0, 2, 3, 4, 6}, {"Default (4)", "2", "3", "4", "6"}, 0};
 // Where the sound plays (app/pad_views.cpp): the Wii U can send it to the TV, the GamePad, or both.
 const Choice SOUND_OUTPUT{"sound_output", {0, 1, 2}, {N_("TV and GamePad"), N_("TV only"), N_("GamePad only")}, 0};
 // The GamePad remote (app/pad_views.cpp): its screen goes to sleep after this long without a touch or
@@ -898,13 +900,17 @@ public:
             {   // The small pictures of photos and videos in My Media: one file, made again as needed.
                 Id iid = id(g, "thumbs");
                 float top = row_h(64);
-                static double looked = -100;
-                static uint64_t size = 0;
-                if (util::now_seconds() - looked > 2) { looked = util::now_seconds(); size = thumb_pack::bytes(); }
-                std::string v = size > 0 ? util::format_bytes(size) : tr("Empty");
+                static std::atomic<bool> clearing{false};  // on a worker: it waits for the card
+                const uint64_t size = clearing ? 0 : thumb_pack::bytes();
+                const bool known = clearing || thumb_pack::size_known();  // the file is read in the first seconds after the start
+                std::string v = !known ? "\xE2\x80\xA6" : size > 0 ? util::format_bytes(size) : tr("Empty");
                 if (value_row(iid, Rect(x0, top, w, 64), tr("Clear thumbnails"), v.c_str(), ic::IMAGE, g) && size > 0) {
-                    thumb_pack::clear();
-                    looked = -100;
+                    clearing = true;
+                    tasks::submit(tasks::API, []() -> std::function<void()> {
+                        thumb_pack::clear();
+                        clearing = false;
+                        return nullptr;
+                    });
                     toast(tr("Thumbnails cleared. They are made again as you browse."), ic::DELETE);
                 }
                 track(iid, top, 64);

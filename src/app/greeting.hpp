@@ -19,6 +19,7 @@ std::string birthday_line();
 Style style();                         // the profile in use; Simple unless chosen otherwise
 const std::string& current();          // "" when off; picks again when the profile or time of day changed, or an hour passed
 Band band_now();
+bool is_new_year(int month, int day);  // January 1st to the 7th: "Happy New Year" in place of the time of day
 
 // The pieces, for the tests: what can be said now, and the line picked from them.
 struct Context {
@@ -27,6 +28,7 @@ struct Context {
     std::string name;                  // "" when the profile has none
     std::string still_title;           // "" when nothing half-watched
     bool welcome_back = false;         // away for a week or more, and not yet welcomed
+    bool new_year = false;             // the first week of January
 };
 struct Line {
     std::string key;                   // stable, to avoid saying the same one twice

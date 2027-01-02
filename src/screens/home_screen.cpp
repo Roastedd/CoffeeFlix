@@ -422,7 +422,7 @@ private:
         yt_personal_ = yt::has_for_you();
         bool personal = yt_personal_;
         if (yt_loading_)
-            scope_.run<youtube::Results>([personal] { return personal ? yt::for_you() : youtube::trending(); },
+            scope_.run<youtube::Results>([personal, alive = scope_.token()] { return personal ? yt::for_you() : youtube::trending(alive); },
                                          [this](youtube::Results r) {
                 yt_ = std::move(r.items);
                 yt_loading_ = false;

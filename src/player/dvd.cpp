@@ -1375,17 +1375,18 @@ void dvd_close_input(AVFormatContext** fmt) {
     dvd_io_free(pb);
 }
 
-void dvd_io_free(AVIOContext* pb) {
+bool dvd_io_free(AVIOContext* pb) {
     if (pb && pb->read_packet == file_read_packet) {
         delete (FileStream*)pb->opaque;
         av_freep(&pb->buffer);
         avio_context_free(&pb);
-        return;
+        return true;
     }
-    if (!pb || pb->read_packet != read_packet) return;
+    if (!pb || pb->read_packet != read_packet) return false;
     delete (DvdStream*)pb->opaque;
     av_freep(&pb->buffer);  // FFmpeg may have replaced the original buffer
     avio_context_free(&pb);
+    return true;
 }
 
 }  // namespace player

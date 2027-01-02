@@ -2,7 +2,10 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstdlib>
 #include <cstring>
+#include <exception>
+#include <memory>
 #include <mutex>
 
 #include "core/json.hpp"
@@ -144,6 +147,7 @@ json_t* snapshot(uint64_t& number) {
     json_t* copy = json_deep_copy(g_root);
     g_dirty = false;
     if (copy) number = ++g_saves;
+    else mark_dirty();  // no memory for it: still to be saved
     return copy;
 }
 
@@ -197,12 +201,11 @@ bool save_now_checked() {
         path = g_path;
     }
     if (!copy) return false;
-    char* text = json_dumps(copy, JSON_INDENT(1));
+    std::unique_ptr<char, void (*)(void*)> text(json_dumps(copy, JSON_INDENT(1)), free);
     json_decref(copy);
-    if (!text) return false;
-    std::string data = text;
-    free(text);
-    const bool ok = write_json(path, data, number);
+    std::string data = text ? text.get() : "";
+    text.reset();
+    const bool ok = !data.empty() && write_json(path, data, number);
     if (!ok) {
         std::lock_guard<std::recursive_mutex> lk(g_m);
         mark_dirty();
@@ -217,9 +220,18 @@ void tick() {
     std::unique_lock<std::recursive_mutex> lk(g_m, std::try_to_lock);
     if (!lk.owns_lock() || g_saving || !g_dirty || util::now_seconds() - g_dirty_since <= 3.0) return;
     g_saving = true;
-    tasks::submit(tasks::API, []() -> std::function<void()> {
-        save_now();
-        g_saving = false;
+    // On the card's own worker: it never waits behind a page's requests.
+    tasks::submit(tasks::LOCAL, []() -> std::function<void()> {
+        struct Finished {
+            ~Finished() { g_saving = false; }  // however it ends: while this is set nothing else is saved
+        } finished;
+        try {
+            save_now();
+        } catch (const std::exception& e) {  // no memory for the text, say: tried again in a few seconds, as after a failed write
+            log_message(LOG_ERROR, "Store", "Saving failed: %s", e.what());
+            std::lock_guard<std::recursive_mutex> lk(g_m);
+            mark_dirty();
+        }
         return nullptr;
     });
 }

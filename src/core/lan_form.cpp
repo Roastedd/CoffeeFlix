@@ -9,6 +9,7 @@
 #include <atomic>
 #include <cstring>
 #include <mutex>
+#include <chrono>
 #include <thread>
 
 #include "core/util.hpp"
@@ -106,11 +107,17 @@ void serve(Server::State& s, int fd) {
 void run(std::shared_ptr<Server::State> s) {
     while (!s->stop.load()) {
         pollfd p{s->fd, POLLIN, 0};
-        if (poll(&p, 1, 250) <= 0) continue;
+        if (const int ready = poll(&p, 1, 250); ready <= 0) {
+            if (ready < 0) std::this_thread::sleep_for(std::chrono::milliseconds(200));  // the network is gone: this would go round without a pause
+            continue;
+        }
         sockaddr_in from;
         socklen_t len = sizeof(from);
         int c = accept(s->fd, (sockaddr*)&from, &len);
-        if (c < 0) continue;
+        if (c < 0) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            continue;
+        }
 #ifdef SO_NOSIGPIPE
         int on = 1;  // a phone that left mid-answer mustn't end the app (macOS)
         setsockopt(c, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof(on));

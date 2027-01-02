@@ -12,7 +12,8 @@ void begin(const char* dir);
 void step(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
 // The run ended the way it should.
 void finish();
-// Once the log works: says in it where the last run's trail stopped, when it did not finish.
+// Once the log works: says in it where the last run's trail stopped. One that did not finish is also kept in BAD_FILE, for Send logs.
+constexpr const char* BAD_FILE = "trail-stopped.txt";
 void report_last_run();
 
 }  // namespace trail

@@ -87,7 +87,11 @@ endif
 CXXFLAGS 	:= $(CFLAGS) -std=gnu++20
 
 ASFLAGS 	:= -g $(ARCH)
-LDFLAGS 	:= -g $(ARCH) $(RPXSPECS) -Wl,--gc-sections -Wl,-Map,$(notdir $*.map)
+# The app's own condition variables instead of wut's (src/platform/wiiu/cond_wait_wiiu.cpp). OLD_COND_WAITS=1: a build without them, to compare.
+ifneq ($(OLD_COND_WAITS),1)
+COND_WAITS 	:= $(foreach f,wait wait_recursive signal broadcast close,-Wl,--wrap=__syscall_cond_$(f))
+endif
+LDFLAGS 	:= -g $(ARCH) $(RPXSPECS) -Wl,--gc-sections -Wl,--wrap=__malloc_lock -Wl,--wrap=__malloc_unlock $(COND_WAITS) -Wl,-Map,$(notdir $*.map)
 
 PKGCONF 	:= $(DEVKITPRO)/portlibs/wiiu/bin/powerpc-eabi-pkg-config
 LIBS 		:= -lavformat -lavcodec -lswresample -lswscale -lavutil -lsmb2 -lmocha \

@@ -770,7 +770,7 @@ void reverify(const Release& rel) {
     g_job = std::make_shared<Job>();
     std::shared_ptr<Job> job = g_job;
     std::string path = g_bundle + ".download";
-    g_scope.run<std::string>([rel, path, job] { return verify(path, rel, *job); }, [rel, path, job](std::string err) {
+    g_scope.run_or<std::string>("the check broke off", [rel, path, job] { return verify(path, rel, *job); }, [rel, path, job](std::string err) {
         if (job != g_job) return;
         g_job.reset();
         if (err.empty()) {
@@ -1036,7 +1036,7 @@ void download() {
     Release rel = g_release;
     std::string dest = g_bundle + ".download";
     log_message(LOG_OK, "Update", "Downloading CoffeeFlix %s (%s)", rel.version.c_str(), util::format_bytes(rel.size).c_str());
-    g_scope.run<std::string>([rel, dest, job] { return fetch(rel, dest, *job); }, [rel, job](std::string err) {
+    g_scope.run_or<std::string>(tr("The download failed"), [rel, dest, job] { return fetch(rel, dest, *job); }, [rel, job](std::string err) {
         if (job != g_job) return;
         g_job.reset();
         if (err == "Cancelled") {

@@ -415,7 +415,18 @@ bool cjk_font(CjkFont which, FontFile& out) {
     return true;
 }
 
-bool network_connected() { return true; }
+bool network_lost() {  // tests: "lost" while the file COFFEEFLIX_OFFLINE_FILE names is there
+    static const char* const file = getenv("COFFEEFLIX_OFFLINE_FILE");
+    static double looked = -1;
+    static std::atomic<bool> lost{false};
+    if (!file) return false;
+    if (const double now = util::now_seconds(); now - looked > 0.5) {
+        looked = now;
+        lost = util::file_exists(file);
+    }
+    return lost;
+}
+bool network_connected() { return !network_lost(); }
 std::string ip_address() { return "127.0.0.1"; }
 void tune_socket(int) {}
 void attach_video_frames(AVCodecContext*) {}
@@ -516,6 +527,7 @@ TextInputState text_input_state() { return g_text_state; }
 const std::string& text_input_value() { return g_text; }
 bool text_input_native() { return false; }
 
+bool text_input_showing() { return g_text_state == TEXT_ACTIVE; }
 void text_input_cancel() {
     if (g_text_state == TEXT_ACTIVE) SDL_StopTextInput();
     g_text_state = TEXT_IDLE;
@@ -575,5 +587,10 @@ void install_crash_reporter() {}
 void main_phase(const char*) {}
 std::string memory_summary() { return "unknown"; }
 void terminate_now(int code) { std::_Exit(code); }
+void cut_network() {}
+void end_process(int code) {
+    std::fflush(nullptr);
+    std::_Exit(code);
+}
 
 }  // namespace platform

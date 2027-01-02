@@ -6,6 +6,8 @@
 #include <sys/stat.h>
 
 #include <algorithm>
+#include <atomic>
+#include <exception>
 #include <memory>
 #include <mutex>
 #include <unordered_map>
@@ -40,6 +42,7 @@ struct Entry {
     bool released = false;           // let go of while it was still loading: dropped as soon as it is ready
     Image img;
     uint64_t last_used = 0;
+    std::atomic<uint32_t> seen{0};   // last_used once more, for the transfer's callback, which must not wait for g_m
     size_t bytes = 0;
     double failed_at = 0;
 };
@@ -97,6 +100,7 @@ std::unordered_map<std::string, std::shared_ptr<Entry>> g_entries;
 std::vector<std::shared_ptr<Entry>> g_ready_to_upload;
 std::unordered_map<std::string, focus::Focus> g_focus;   // where the people are in the photos asked for with FOCUS
 uint64_t g_frame = 0;
+std::atomic<uint32_t> g_frame_now{0};  // g_frame once more, readable without g_m
 size_t g_budget = 96u << 20;
 size_t g_used = 0;
 bool g_released = false;   // something was let go of while loading: look for it when it is ready
@@ -291,6 +295,12 @@ int least_reduction(const std::string& data, int64_t w, int64_t h) {
 }
 }  // namespace
 
+// Over the limit, whether or not it can be decoded smaller.
+static bool oversized(const std::string& data) {
+    int64_t w = 0, h = 0;
+    return stated_size(data, w, h) && over_limit(w, h);
+}
+
 bool too_big(const std::string& data) {
     int64_t w = 0, h = 0;
     return stated_size(data, w, h) && least_reduction(data, w, h) == 0;
@@ -364,6 +374,7 @@ namespace {
 constexpr uint64_t REMOTE_STAMP = 0x52454d4f54453031ull;  // "REMOTE01"
 constexpr int64_t REMOTE_MAX_AGE = 14 * 86400;
 constexpr size_t REMOTE_KEEP_MAX = 300 << 10;
+constexpr double RETRY_SECONDS = 45;  // a picture that failed, while it is still being looked at
 bool remote_kept(const std::string& url) {
     if (!util::starts_with(url, "http://") && !util::starts_with(url, "https://")) return false;
     return url.find("previews-ttv") == std::string::npos && url.find("live_user") == std::string::npos && url.find("/live") == std::string::npos &&
@@ -371,8 +382,103 @@ bool remote_kept(const std::string& url) {
 }
 uint64_t remote_key(const std::string& url) { return util::hash64("remote|" + url); }
 
+// The two picture workers must not sit in requests to a site that says nothing: every other picture of the page waits behind them.
+constexpr long SILENT_SECONDS = 6;         // connected, and (nearly) nothing coming for this long
+constexpr double CONNECT_SECONDS = 8;      // no connection yet (of 4,000 good ones on the console, handshake and all, 1 in 200 took over 6 s)
+constexpr double UNWANTED_SECONDS = 3;     // one nobody looks at any more gets this long: most are nearly there by then, and kept for the next time
+constexpr uint32_t UNWANTED_FRAMES = 30;   // not asked for in so many frames: scrolled away, or the page was left
+
+// Sites that did not answer. After two failures with no answer in between (one can be a lost connection) its pictures are not
+// asked for for a while, growing from 15 s to 2 minutes; any answer clears it, and so does the network coming back.
+struct Quiet {
+    int misses = 0;
+    double until = 0;
+};
+std::mutex g_quiet_m;  // only the map, never held over a transfer
+std::unordered_map<std::string, Quiet> g_quiet;
+
+std::string host_of(const std::string& url) {
+    const size_t scheme = url.find("://");
+    if (scheme == std::string::npos) return "";
+    const size_t from = scheme + 3, end = url.find_first_of("/?#", from);
+    const std::string host = url.substr(from, end == std::string::npos ? end : end - from);
+    const size_t at = host.rfind('@');  // (a sign-in in the address is nobody's business, the log's least of all)
+    return at == std::string::npos ? host : host.substr(at + 1);
+}
+
+// Seconds until the site's pictures are asked for again; 0: now.
+double quiet_for(const std::string& host) {
+    std::lock_guard<std::mutex> lk(g_quiet_m);
+    auto it = g_quiet.find(host);
+    return it == g_quiet.end() ? 0 : std::max(0.0, it->second.until - util::now_seconds());
+}
+
+void host_answered(const std::string& host) {
+    std::lock_guard<std::mutex> lk(g_quiet_m);
+    g_quiet.erase(host);
+}
+
+void host_silent(const std::string& host) {
+    double wait = 0;
+    {
+        std::lock_guard<std::mutex> lk(g_quiet_m);
+        Quiet& q = g_quiet[host];
+        const double now = util::now_seconds();
+        if (now < q.until) return;  // the other worker was in there at the same time: one silence, not two
+        if (++q.misses < 2) return;
+        wait = std::min(120.0, 15.0 * (1 << std::min(q.misses - 2, 3)));
+        q.until = now + wait;
+    }
+    log_message(LOG_WARNING, "Images", "%s doesn't answer: its pictures are asked for again in %.0f s", host.c_str(), wait);
+}
+
+enum Fetched { GOT, FAILED_IT, NOT_WANTED, SITE_QUIET };
+
+Fetched fetch(const std::shared_ptr<Entry>& e, std::string& data, double& retry_in) {
+    const std::string host = host_of(e->url);
+    retry_in = quiet_for(host);
+    if (retry_in > 0) return SITE_QUIET;
+    http::Request req;
+    req.url = e->url;
+    req.timeout = 20;
+    req.stall_seconds = SILENT_SECONDS;
+    req.max_bytes = (e->flags & CACHE) ? LOGO_MAX_BYTES : 12u << 20;
+    const double began = util::now_seconds();
+    bool unwanted = false, unreachable = false;
+    req.keep_going = [&](double sent_at) {
+        const double took = util::now_seconds() - began;
+        unreachable = sent_at <= 0 && took > CONNECT_SECONDS;
+        unwanted = took > UNWANTED_SECONDS && g_frame_now.load() - e->seen.load() > UNWANTED_FRAMES;
+        return !unreachable && !unwanted;
+    };
+    http::Response r = http::perform(req);
+    // (6, 7, 28, 35: no address, no connection, nothing for too long, no handshake. What the app ended itself says nothing about the site.)
+    const bool silent = r.status == 0 && !unwanted && !http::offline() &&
+                        (unreachable || r.curl_code == 6 || r.curl_code == 7 || r.curl_code == 28 || r.curl_code == 35);
+    if (r.status > 0) host_answered(host);
+    else if (silent) host_silent(host);
+    if (r.ok()) {
+        data = std::move(r.body);
+        return GOT;
+    }
+    if (unwanted) return NOT_WANTED;
+    return FAILED_IT;
+}
+
+// The picture could not be had. `retry_in`: seconds until it may be asked for again.
+void give_up(const std::shared_ptr<Entry>& e, double retry_in) {
+    std::lock_guard<std::mutex> lk(g_m);
+    if (e->img.ready || e->pending) {
+        e->state = READY;  // the preview stays
+        return;
+    }
+    e->state = FAILED;
+    e->failed_at = util::now_seconds() + retry_in - RETRY_SECONDS;
+    e->img.failed = true;
+}
+
 void load_job(std::shared_ptr<Entry> e) {
-    tasks::submit(tasks::IMAGES, [e]() -> std::function<void()> {
+    auto load = [e]() -> std::function<void()> {
         {
             std::lock_guard<std::mutex> lk(g_m);
             // Asked for twice while it waited in the queue (or done by the other request meanwhile): nothing more to do.
@@ -405,6 +511,7 @@ void load_job(std::shared_ptr<Entry> e) {
         std::unique_lock<std::mutex> card(g_card_m, std::defer_lock);
         std::string local_path;  // a file on the card: its small version is kept for the next time
         bool fetched = false;  // from a site just now (and not from the card)
+        double quiet = 0;  // seconds until its site is asked again: it wasn't now
         bool from_pack = false;  // the copy kept from an earlier visit
         if (util::starts_with(e->url, "http://") || util::starts_with(e->url, "https://")) {
             if ((e->flags & CACHE) && util::read_file(logo_file(e->url), data) && !data.empty()) {
@@ -413,13 +520,13 @@ void load_job(std::shared_ptr<Entry> e) {
                 ok = true;  // seen before, in the last two weeks: no connection, no handshake, no waiting for the site
                 from_pack = true;
             } else {
-                http::Request req;
-                req.url = e->url;
-                req.timeout = 20;
-                req.max_bytes = (e->flags & CACHE) ? LOGO_MAX_BYTES : 12u << 20;
-                http::Response r = http::perform(req);
-                ok = r.ok();
-                data = std::move(r.body);
+                const Fetched result = fetch(e, data, quiet);
+                if (result == NOT_WANTED) {  // scrolled away meanwhile: not failed, and asked for again when it is looked at again
+                    std::lock_guard<std::mutex> lk(g_m);
+                    e->state = QUEUED;
+                    return nullptr;
+                }
+                ok = result == GOT;
                 fetched = true;
             }
         } else if (smb::is_url(e->url)) {
@@ -461,24 +568,31 @@ void load_job(std::shared_ptr<Entry> e) {
             if (g_focus.size() > 4000) g_focus.clear();
             g_focus[e->url] = f;
         }
-        const bool hopeless = ok && !s && too_big(data);  // asking again gets the same picture
+        const bool hopeless = ok && !s && oversized(data);  // asking again gets the same picture
         if (s && fetched && (e->flags & CACHE)) logo_store(e->url, data);
         else if (s && fetched && remote_kept(e->url) && data.size() <= REMOTE_KEEP_MAX) thumb_pack::put(remote_key(e->url), REMOTE_STAMP, data);
         std::string().swap(data);   // the file's bytes (8 MB for a phone photo) are not needed any more
         if (s && !local_path.empty() && !(e->flags & BLUR) && e->max_w > 0 && e->max_w <= 640 &&
             (util::file_extension(local_path) == "jpg" || util::file_extension(local_path) == "jpeg"))
             thumb_cache::store(local_path, e->max_w, e->max_h, s);
-        std::lock_guard<std::mutex> lk(g_m);
         if (s) {
+            std::lock_guard<std::mutex> lk(g_m);
             publish(e, s, true);
-        } else if (e->img.ready || e->pending) {
-            e->state = READY;  // the preview stays: the picture couldn't be had
         } else {
-            e->state = FAILED;
             // 1e9: never asked for again. A logo that did not come (a site that is down, one too big) is asked for again in 10 minutes
             // and not in 45 s: its station card is on screen all the while.
-            e->failed_at = util::now_seconds() + (hopeless ? 1e9 : (e->flags & CACHE) ? 555 : 0);
-            e->img.failed = true;
+            give_up(e, hopeless ? 1e9 : quiet > 0 ? quiet : (e->flags & CACHE) ? 600 : RETRY_SECONDS);
+        }
+        return nullptr;
+    };
+    tasks::submit(tasks::IMAGES, [e, load]() -> std::function<void()> {
+        // Out of memory in a decode, or a picture made to break one: that picture fails. Left to the worker's own catch the entry
+        // would stay "loading" for the rest of the run, never shown, never asked for again and never dropped.
+        try {
+            return load();
+        } catch (const std::exception& error) {
+            give_up(e, RETRY_SECONDS);
+            log_message(LOG_WARNING, "Images", "A picture couldn't be loaded: %s", error.what());
         }
         return nullptr;
     });
@@ -506,6 +620,8 @@ void upload(Entry& e, SDL_Surface* s, bool final) {
         e.bytes = (size_t)s->w * s->h * 4;
         g_used += e.bytes;
         if (final) e.state = READY;
+    } else if (final && e.img.tex) {
+        e.state = READY;  // no memory for it: the preview stays
     } else if (final) {
         e.state = FAILED;
         e.img.failed = true;
@@ -571,11 +687,30 @@ void init(size_t budget_bytes) { g_budget = budget_bytes; }
 void shutdown() { clear(); }
 
 void begin_frame() {
+    {
+        static bool was_offline = false;
+        const bool offline = http::offline();
+        if (was_offline && !offline) {  // back: a site that seemed silent may only have been out of reach
+            std::lock_guard<std::mutex> lk(g_quiet_m);
+            g_quiet.clear();
+        }
+        was_offline = offline;
+    }
+#if defined(__WIIU__) && defined(SDL_WIIU_UPLOAD_FAILURES)
+    {   // (tools/patches/sdl2/0009: whether this ever happens on a console is not known yet)
+        static bool told = false;
+        if (!told && SDL_WiiUGetUploadFailures() > 0) {
+            told = true;
+            log_message(LOG_WARNING, "Images", "The copy engine didn't finish a texture: the processor copies them from here on");
+        }
+    }
+#endif
     struct Todo { std::shared_ptr<Entry> e; SDL_Surface* s; bool final; };   // final: the picture itself, not a preview
     std::vector<Todo> todo;
     {
         std::lock_guard<std::mutex> lk(g_m);
         g_frame++;
+        g_frame_now.store((uint32_t)g_frame);
         bury();
         // Upload budget: a few textures per frame keeps frame times flat.
         size_t budget_px = 700 * 1000;
@@ -616,6 +751,7 @@ const Image* get(const std::string& url, int max_w, int max_h, int flags) {
         e->max_h = max_h;
         e->flags = flags;
         e->last_used = g_frame;
+        e->seen.store((uint32_t)g_frame);
         e->state = LOADING;   // queued below: the next frame's get() must not queue it again (every picture was fetched twice)
         g_entries[key] = e;
         load_job(e);
@@ -623,11 +759,12 @@ const Image* get(const std::string& url, int max_w, int max_h, int flags) {
     }
     e = it->second;
     e->last_used = g_frame;
+    e->seen.store((uint32_t)g_frame);
     e->released = false;   // wanted again
     if (e->state == QUEUED) {
         e->state = LOADING;  // re-queue after being skipped
         load_job(e);
-    } else if (e->state == FAILED && util::now_seconds() - e->failed_at > 45) {
+    } else if (e->state == FAILED && util::now_seconds() - e->failed_at > RETRY_SECONDS) {
         e->state = LOADING;
         e->img.failed = false;
         load_job(e);

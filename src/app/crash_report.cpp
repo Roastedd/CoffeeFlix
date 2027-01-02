@@ -25,6 +25,7 @@ namespace crash_report {
 namespace {
 
 char g_path[256];  // the crash file, set by install (a plain array: read while things are going wrong)
+std::atomic<int> g_file{-1};  // and open for writing from report_last_run on
 
 constexpr const char* CRASH_FILE = "coffeeflix-crash.log";
 constexpr const char* CRASH_PREVIOUS = "coffeeflix-crash-previous.log";
@@ -104,7 +105,12 @@ void log_lines(LogLevel level, const char* system, const std::string& text) {
 
 void note_raw(const char* text, size_t length) {
     if (!g_path[0] || !length) return;
-    int fd = open(g_path, O_WRONLY | O_CREAT | O_APPEND, 0644);
+    const int kept = g_file.load();
+    if (kept >= 0 && write(kept, text, length) == (ssize_t)length) {
+        fsync(kept);
+        return;
+    }
+    int fd = open(g_path, O_WRONLY | O_CREAT | O_APPEND, 0644);  // (before report_last_run, or the file was lost)
     if (fd < 0) return;
     ssize_t ignored = write(fd, text, length);
     (void)ignored;
@@ -130,6 +136,8 @@ void report_last_run(const std::string& dir) {
         std::remove(kept.c_str());
         std::rename(crash.c_str(), kept.c_str());
     }
+    // The last run's is read and out of the way: from here on this run's is kept open for note_raw.
+    if (g_path[0] && g_file.load() < 0) g_file = open(g_path, O_WRONLY | O_CREAT | O_APPEND, 0644);
 
     // A log that stops anywhere but at "Shutting down": the last lines it got to the card.
     std::string previous;

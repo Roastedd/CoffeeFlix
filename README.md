@@ -61,7 +61,7 @@ CoffeeFlix is free. If you enjoy it, you can [buy me a coffee on Ko-fi](https://
 
 | | |
 | --- | --- |
-| ▶️ **YouTube** | No sign-in needed. Subscriptions live on your SD card, and so does the *For you* feed, which learns from what you watch without sending anything anywhere. You get channel pages (videos, Shorts, live, playlists), search, *Watch later*, history, captions and [SponsorBlock](https://sponsor.ajay.app) skipping. Chapters show on the seek bar and in a list, an *Up next* panel sits beside the video, comment times are tappable, and a search page keeps your history (forget one search with Y, or clear them all). Pick 360p to 1080p from the player; 720p is the default. Videos with dubbed audio play in their original language, and the player lists the dubs if you'd rather hear one. |
+| ▶️ **YouTube** | No sign-in needed. Subscriptions live on your SD card, and so does the *For you* feed, which learns from what you watch without sending anything anywhere. You get channel pages (videos, Shorts, live, playlists), search, *Watch later*, history, captions and [SponsorBlock](https://sponsor.ajay.app) skipping. Chapters show on the seek bar and in a list, an *Up next* panel sits beside the video, comment times are tappable, and a search page keeps your history (forget one search with Y, or clear them all). Pick 360p to 1080p from the player, or leave it on *Auto*, which takes as much as your connection carries. Videos with dubbed audio play in their original language, and the player lists the dubs if you'd rather hear one. |
 | 🎞️ **Jellyfin** | Sign in with Quick Connect or a password. Continue watching, next up, seasons and episodes, server subtitles, and your progress syncs back to the server. When an episode ends, the next one starts after a countdown you can cancel (and YouTube can do the same with its suggested video). |
 | 🎮 **Twitch** | Sign in with a code from your phone, see the channels you follow, and watch live channels and past broadcasts at the quality you choose. Chat has emotes and its own on-screen keyboard. |
 | 📻 **Radio** | The 40,000+ stations of radio-browser.info, by country or genre, with the song that's playing. Keep favorites with a heart, add your own station by its stream address, and find what you played lately. BBC local radio and UK stations play too. |
@@ -134,11 +134,11 @@ ffmpeg -i input.mkv -map 0 -c:v libx264 -profile:v high -level 4.0 -pix_fmt yuv4
 
 Audio can be MP3, AAC, FLAC, Vorbis, Opus, ALAC, WavPack, WAV, AC-3, Windows Media Audio, AIFF or Monkey's Audio (surround is mixed down to stereo). Subtitles can be embedded SRT, ASS, WebVTT or mov_text, or an `.srt` file next to the video. Jellyfin plays what the Wii U can handle directly and has the server convert the rest.
 
-If a video stutters, lower the quality from the player. 60 fps video is off by default because it's twice the work for the console; YouTube only has 30 fps versions of 60 fps videos up to 480p.
+If a video stutters or keeps buffering, lower the quality from the player. Videos download over four connections at a time and keep a stretch ready ahead of you, so a short dip in the Wi-Fi goes by unnoticed. 60 fps video is twice the work for the console; YouTube only has 30 fps versions of 60 fps videos up to 480p.
 
 If the Wii U's hardware decoder gives no picture, the player switches to a safer mode by itself (hardware decoding without B-frames, then software decoding) and remembers it. You can change it back under *Settings > Video decoding*.
 
-**If something goes wrong**, CoffeeFlix writes a log of every run to `sd:/wiiu/apps/coffeeflix/coffeeflix.log`, and keeps the one before as `coffeeflix-previous.log` (the one you want after a freeze). Please attach it when you report a problem.
+**If something goes wrong**, CoffeeFlix writes a log of every run to `sd:/wiiu/apps/coffeeflix/coffeeflix.log`, and keeps the one before as `coffeeflix-previous.log` (the one you want after a freeze). The easiest way to share it is *Settings > Send logs*, which gives you a link to paste in your report; you can also attach the file itself.
 
 ## Translations
 

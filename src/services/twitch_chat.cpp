@@ -153,7 +153,7 @@ private:
         return data->manager->current(data->generation) && !http::paused() ? 0 : 1;
     }
     CURL* connect(uint64_t generation) {
-        if (http::paused()) return nullptr;
+        if (http::paused() || http::offline()) return nullptr;
         CURL* curl = curl_easy_init();
         if (!curl) return nullptr;
         Progress p{this, generation};

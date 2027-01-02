@@ -192,7 +192,9 @@ void build_sfx() {
 
 bool init() {
     g_ring.assign(RING_FRAMES * CHANNELS, 0);
+    const Uint32 began = SDL_GetTicks();
     build_sfx();
+    const Uint32 made = SDL_GetTicks();
     SDL_AudioSpec want{}, have{};
     want.freq = RATE;
     want.format = AUDIO_S16SYS;
@@ -207,7 +209,8 @@ bool init() {
     if (have.freq != RATE || have.channels != CHANNELS || have.format != AUDIO_S16SYS)
         log_message(LOG_WARNING, "Audio", "Got %d Hz, %d ch, fmt %x", have.freq, have.channels, have.format);
     SDL_PauseAudioDevice(g_dev, 0);
-    log_message(LOG_OK, "Audio", "Output %d Hz, %d frames/callback", have.freq, have.samples);
+    log_message(LOG_OK, "Audio", "Output %d Hz, %d frames/callback (interface sounds %u ms, device %u ms)", have.freq, have.samples,
+                (unsigned)(made - began), (unsigned)(SDL_GetTicks() - made));
     return true;
 }
 

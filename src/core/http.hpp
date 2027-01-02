@@ -68,7 +68,7 @@ struct Response {
 // socket_setup, when given, runs on new sockets of big_buffers requests before they connect
 // (Wii U buffer sizes).
 void init(const std::string& ca_bundle_path, void (*socket_setup)(int fd) = nullptr);
-void shutdown();
+bool shutdown();  // false when a request is still on the way after a second: then nothing was taken down, and it can be asked again
 void set_verify_tls(bool verify);
 bool verify_tls();
 // Ends the transfers in progress now, each failing as cancelled; ones started afterwards go ahead.
@@ -81,6 +81,10 @@ bool paused();
 // The app is in the background (HOME) or closing: requests fail at once ("App in the background") and the ones running end,
 // except those with a Connection of their own (the player's stream) or marked background_ok. False when the app is back.
 void set_background(bool background);
+// The console lost its network connection: requests fail at once, and those on the way end, until it is back. Without this every screen's
+// request ran into its timeout, or sat in a name lookup that can't be cancelled, and all the threads there are waited for nothing.
+void set_offline(bool offline);
+bool offline();  // for what looks names up without going through here
 const std::string& ca_bundle();
 
 Response perform(const Request& req);
@@ -100,6 +104,7 @@ public:
 private:
     friend Response perform(const Request& req);
     void* curl_ = nullptr;
+    unsigned net_round_ = 0;  // which stretch of being online its open connection is from
 };
 
 Response get(const std::string& url, std::vector<std::pair<std::string, std::string>> headers = {}, long timeout = 20,
