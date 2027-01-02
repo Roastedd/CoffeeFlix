@@ -47,6 +47,9 @@
 
 CoffeeFlix is free. If you enjoy it, you can [buy me a coffee on Ko-fi](https://ko-fi.com/ubecatstudio). ☕
 
+> [!TIP]
+> 🎉 **Happy New Year! [CoffeeFlix 2.6.2](https://github.com/Roastedd/CoffeeFlix/releases/tag/v2.6.2) is out.** It has fixes for YouTube videos that stopped after about a minute, for freezes after a lost Wi-Fi connection or while closing the app, and for button presses that were missed. Videos now download over four connections at a time. Update from *Settings > Updates and about*.
+
 > [!IMPORTANT]
 > **Official sources.** The only official downloads are the [releases on this repository](https://github.com/Roastedd/CoffeeFlix/releases) and [roastedd.github.io/CoffeeFlix](https://roastedd.github.io/CoffeeFlix/). Builds offered anywhere else under this name are not from me.
 
@@ -71,7 +74,7 @@ CoffeeFlix is free. If you enjoy it, you can [buy me a coffee on Ko-fi](https://
 | 📀 **DVDs you own** | Play your own disc images (`.iso`, including split images) and `VIDEO_TS` folders from *My Media*, with a title picker, chapters, subtitles and the audio language you choose. Copy-protected discs aren't played. |
 | 🕹️ **Your Wii U games** | A Games section with your installed games and their pictures, a *Recently played* row on Home, and games start straight from CoffeeFlix. |
 | 👥 **Profiles and Kids profiles** | Everyone gets their own picture, history and settings. A Kids profile only shows the channels you pick, a grown-ups' code (PIN or button combination) gets you out, and screen time limits can differ on school days and weekends. |
-| ✨ **Make it yours** | Choose the page CoffeeFlix opens on, hide the sections you don't use, a greeting and a birthday surprise, quiet sounds with their own volume, and a sleep timer that fades the sound out. |
+| ✨ **Make it yours** | Choose the page CoffeeFlix opens on, hide the sections you don't use, a greeting (with a *Happy New Year* in the first week of January) and a birthday surprise, quiet sounds with their own volume, and a sleep timer that fades the sound out. |
 | 📱 **GamePad as a remote** | Browse on both screens, then control playback from the GamePad while the video plays on the TV. |
 | 🏠 **Home and search** | A Home screen and search that cover all of the above, and music that keeps playing while you browse. |
 | 🌍 **11 languages** | In English, Tagalog, Spanish, French, German, Italian, Portuguese, Dutch, Japanese, Chinese and Korean. It follows the Wii U's language, or you can pick one under *Settings > Language*. |
@@ -83,6 +86,8 @@ CoffeeFlix is free. If you enjoy it, you can [buy me a coffee on Ko-fi](https://
 3. Start CoffeeFlix from the Wii U Menu. You need [Aroma](https://aroma.foryour.cafe).
 
 Still on Tiramisu? Download `coffeeflix-tiramisu.zip` from the releases page instead, extract it the same way and start CoffeeFlix from the Homebrew Launcher. It's newer and less tested than the Aroma version, so please report any problems.
+
+**Updating:** on Aroma, *Settings > Updates and about > Check for updates* downloads the new version and installs it when you close the app. On Tiramisu, or if you prefer, extract the new zip over the old one. Your settings are kept either way.
 
 For local media, put files in the `Videos`, `Music`, `Photos` and `Books` folders the app creates next to itself.
 
@@ -138,7 +143,9 @@ If a video stutters or keeps buffering, lower the quality from the player. Video
 
 If the Wii U's hardware decoder gives no picture, the player switches to a safer mode by itself (hardware decoding without B-frames, then software decoding) and remembers it. You can change it back under *Settings > Video decoding*.
 
-**If something goes wrong**, CoffeeFlix writes a log of every run to `sd:/wiiu/apps/coffeeflix/coffeeflix.log`, and keeps the one before as `coffeeflix-previous.log` (the one you want after a freeze). The easiest way to share it is *Settings > Send logs*, which gives you a link to paste in your report; you can also attach the file itself.
+**If something goes wrong**, CoffeeFlix writes a log of every run to `sd:/wiiu/apps/coffeeflix/coffeeflix.log`, and keeps the one before as `coffeeflix-previous.log` (the one you want after a freeze). The easiest way to share it is *Settings > Updates and about > Send logs*, which gives you a link to paste in your report; you can also attach the file itself.
+
+**Supporter previews**: monthly supporters on [Ko-fi](https://ko-fi.com/ubecatstudio) get new features early, from *Settings > Updates and about*, with the email they used on Ko-fi. CoffeeFlix itself stays free.
 
 ## Translations
 
